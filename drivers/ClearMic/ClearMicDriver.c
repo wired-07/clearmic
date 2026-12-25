@@ -37,8 +37,6 @@
 #define kClearMic_RingFrames       65536U /* power of two, ~1.36 s at 48 kHz */
 #define kClearMic_RingMask         (kClearMic_RingFrames - 1U)
 #define kClearMic_ZeroTSPeriod     16384U
-#define kClearMic_MinBufferFrames  16U
-#define kClearMic_MaxBufferFrames  4096U
 
 #define kClearMic_StaleSeconds     0.25
 
@@ -70,7 +68,6 @@ static AudioServerPlugInHostRef gHost = NULL;
 static _Atomic uint32_t gRefCount = 0;
 static _Atomic uint32_t gIOClientCount = 0;
 static _Atomic uint64_t gAnchorHostTime = 0;
-static _Atomic uint32_t gBufferFrameSize = 256U;
 static Float64 gHostTicksPerFrame = 1.0;
 
 /* Lock-free sample-time ring buffer (written by WriteMix, read by ReadInput). */
@@ -330,7 +327,6 @@ static Boolean ClearMic_DeviceHasProperty(const AudioObjectPropertyAddress *addr
         case kAudioDevicePropertyClockDomain:
         case kAudioDevicePropertyDeviceIsAlive:
         case kAudioDevicePropertyDeviceIsRunning:
-        case kAudioDevicePropertyDeviceIsRunningSomewhere:
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
         case kAudioDevicePropertyLatency:
@@ -345,9 +341,6 @@ static Boolean ClearMic_DeviceHasProperty(const AudioObjectPropertyAddress *addr
         case kAudioDevicePropertyZeroTimeStampPeriod:
         case kAudioDevicePropertyClockAlgorithm:
         case kAudioDevicePropertyClockIsStable:
-        case kAudioDevicePropertyStreamConfiguration:
-        case kAudioDevicePropertyBufferFrameSize:
-        case kAudioDevicePropertyBufferFrameSizeRange:
             return true;
         default:
             return false;
@@ -357,7 +350,6 @@ static Boolean ClearMic_DeviceHasProperty(const AudioObjectPropertyAddress *addr
 static OSStatus ClearMic_DeviceIsPropertySettable(const AudioObjectPropertyAddress *addr, Boolean *outIsSettable) {
     switch (addr->mSelector) {
         case kAudioDevicePropertyNominalSampleRate:
-        case kAudioDevicePropertyBufferFrameSize:
             *outIsSettable = true;
             return 0;
         default:
@@ -400,7 +392,6 @@ static OSStatus ClearMic_DeviceGetPropertyDataSize(const AudioObjectPropertyAddr
         case kAudioDevicePropertyClockDomain:
         case kAudioDevicePropertyDeviceIsAlive:
         case kAudioDevicePropertyDeviceIsRunning:
-        case kAudioDevicePropertyDeviceIsRunningSomewhere:
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
         case kAudioDevicePropertyLatency:
@@ -409,14 +400,12 @@ static OSStatus ClearMic_DeviceGetPropertyDataSize(const AudioObjectPropertyAddr
         case kAudioDevicePropertyZeroTimeStampPeriod:
         case kAudioDevicePropertyClockAlgorithm:
         case kAudioDevicePropertyClockIsStable:
-        case kAudioDevicePropertyBufferFrameSize:
             *outSize = (UInt32)sizeof(UInt32);
             return 0;
         case kAudioDevicePropertyNominalSampleRate:
             *outSize = (UInt32)sizeof(Float64);
             return 0;
         case kAudioDevicePropertyAvailableNominalSampleRates:
-        case kAudioDevicePropertyBufferFrameSizeRange:
             *outSize = (UInt32)sizeof(AudioValueRange);
             return 0;
         case kAudioDevicePropertyPreferredChannelsForStereo:
@@ -424,13 +413,6 @@ static OSStatus ClearMic_DeviceGetPropertyDataSize(const AudioObjectPropertyAddr
             return 0;
         case kAudioDevicePropertyPreferredChannelLayout:
             *outSize = (UInt32)sizeof(AudioChannelLayout);
-            return 0;
-        case kAudioDevicePropertyStreamConfiguration:
-            if (addr->mScope == kAudioObjectPropertyScopeInput || addr->mScope == kAudioObjectPropertyScopeOutput) {
-                *outSize = (UInt32)sizeof(AudioBufferList);
-            } else {
-                *outSize = (UInt32)sizeof(UInt32);
-            }
             return 0;
         default:
             return kAudioHardwareUnknownPropertyError;
@@ -471,7 +453,6 @@ static OSStatus ClearMic_DeviceGetPropertyData(
         case kAudioDevicePropertyClockIsStable:
             return ClearMic_CopyUInt32(1U, inDataSize, outDataSize, outData);
         case kAudioDevicePropertyDeviceIsRunning:
-        case kAudioDevicePropertyDeviceIsRunningSomewhere:
             return ClearMic_CopyUInt32(
                 atomic_load_explicit(&gIOClientCount, memory_order_acquire) > 0U ? 1U : 0U,
                 inDataSize, outDataSize, outData
@@ -531,36 +512,6 @@ static OSStatus ClearMic_DeviceGetPropertyData(
             return ClearMic_CopyUInt32(kClearMic_ZeroTSPeriod, inDataSize, outDataSize, outData);
         case kAudioDevicePropertyClockAlgorithm:
             return ClearMic_CopyUInt32(kAudioDeviceClockAlgorithmSimpleIIR, inDataSize, outDataSize, outData);
-        case kAudioDevicePropertyStreamConfiguration: {
-            if (addr->mScope == kAudioObjectPropertyScopeInput || addr->mScope == kAudioObjectPropertyScopeOutput) {
-                if (inDataSize < sizeof(AudioBufferList)) return kAudioHardwareBadPropertySizeError;
-                AudioBufferList *abl = (AudioBufferList *)outData;
-                UInt32 frames = atomic_load_explicit(&gBufferFrameSize, memory_order_relaxed);
-                abl->mNumberBuffers = 1U;
-                abl->mBuffers[0].mNumberChannels = kClearMic_Channels;
-                abl->mBuffers[0].mDataByteSize = frames * kClearMic_BytesPerFrame;
-                abl->mBuffers[0].mData = NULL;
-                *outDataSize = (UInt32)sizeof(AudioBufferList);
-                return 0;
-            }
-            if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            ((AudioBufferList *)outData)->mNumberBuffers = 0U;
-            *outDataSize = (UInt32)sizeof(UInt32);
-            return 0;
-        }
-        case kAudioDevicePropertyBufferFrameSize:
-            return ClearMic_CopyUInt32(
-                atomic_load_explicit(&gBufferFrameSize, memory_order_relaxed),
-                inDataSize, outDataSize, outData
-            );
-        case kAudioDevicePropertyBufferFrameSizeRange: {
-            if (inDataSize < sizeof(AudioValueRange)) return kAudioHardwareBadPropertySizeError;
-            AudioValueRange *range = (AudioValueRange *)outData;
-            range->mMinimum = (Float64)kClearMic_MinBufferFrames;
-            range->mMaximum = (Float64)kClearMic_MaxBufferFrames;
-            *outDataSize = (UInt32)sizeof(AudioValueRange);
-            return 0;
-        }
         default:
             return kAudioHardwareUnknownPropertyError;
     }
@@ -576,14 +527,6 @@ static OSStatus ClearMic_DeviceSetPropertyData(
             if (inDataSize < sizeof(Float64) || inData == NULL) return kAudioHardwareBadPropertySizeError;
             Float64 rate = *((const Float64 *)inData);
             if (fabs(rate - kClearMic_SampleRate) >= 1.0) return kAudioDeviceUnsupportedFormatError;
-            return 0;
-        }
-        case kAudioDevicePropertyBufferFrameSize: {
-            if (inDataSize < sizeof(UInt32) || inData == NULL) return kAudioHardwareBadPropertySizeError;
-            UInt32 frames = *((const UInt32 *)inData);
-            if (frames < kClearMic_MinBufferFrames) frames = kClearMic_MinBufferFrames;
-            if (frames > kClearMic_MaxBufferFrames) frames = kClearMic_MaxBufferFrames;
-            atomic_store_explicit(&gBufferFrameSize, frames, memory_order_release);
             return 0;
         }
         default:
