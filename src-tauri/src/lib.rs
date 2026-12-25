@@ -356,6 +356,8 @@ pub fn run() {
             commands::quit_app,
             commands::get_autostart_enabled,
             commands::set_autostart_enabled,
+            commands::calibrate_noise_floor,
+            commands::reset_noise_calibration,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearMic");

@@ -4,8 +4,8 @@ Takes about 30 seconds, **no BlackHole download and no reboot required**. ClearM
 
 ---
 
-### 1. Download & Open `ClearMic-0.1.0-arm64.pkg`
-1. Download **`ClearMic-0.1.0-arm64.pkg`** from the latest Release (or GitHub Actions artifact) and double-click it.
+### 1. Download & Open `ClearMic-0.2.0-arm64.pkg`
+1. Download **`ClearMic-0.2.0-arm64.pkg`** from the latest Release (or GitHub Actions artifact) and double-click it.
 2. Because ClearMic is free and ad-hoc signed (no paid Apple Developer certificate), macOS blocks it once.
    - Click **Done**.
    - Open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to ClearMic.
@@ -27,7 +27,8 @@ Click **Continue → Install**. The installer automatically:
 1. Click the **ClearMic icon** in your top menu bar to open the Liquid Glass popover *(click anywhere outside or press `Esc` to hide it)*.
 2. Click **Allow** when macOS asks for **Microphone** permission. *(If missed, enable it under **System Settings → Privacy & Security → Microphone**.)*
 3. Confirm your **real microphone** is selected (never `ClearMic`).
-4. Leave **Voice Cleanup** ON with **Balanced** (or try **ATK** for dual-stage gating).
+4. Leave **Voice Cleanup** ON with **Balanced** *(or **Strong** for very loud headset hiss/fans)*.
+   - **Pro Tip for Noisy Headsets:** Stay silent for 2 seconds and click **`Calibrate Noise (2s)`** right below the presets to lock an exact fingerprint of your mic's hiss. Even without clicking it, ClearMic automatically learns and adapts to your room noise continuously!
 5. Open **Discord → Settings → Voice & Video**:
    - Set **Input Device** to **`ClearMic`**.
    - Turn **OFF** Discord's built-in **Krisp / Noise Suppression**, **Echo Cancellation**, and **Automatic Gain Control**.

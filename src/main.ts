@@ -82,6 +82,10 @@ const els = {
   cleanToggle: $<HTMLInputElement>("clean-toggle"),
   cleanSubtitle: $("clean-subtitle"),
   presetButtons: Array.from(document.querySelectorAll<HTMLButtonElement>("#preset-group .seg-btn")),
+  calibrateBtn: $<HTMLButtonElement>("calibrate-btn"),
+  calBtnLabel: $("cal-btn-label"),
+  calMeta: $("cal-meta"),
+  resetCalBtn: $<HTMLButtonElement>("reset-cal-btn"),
 
   monitorToggle: $<HTMLInputElement>("monitor-toggle"),
   monitorSelect: $<HTMLSelectElement>("monitor-select"),
@@ -106,6 +110,15 @@ const els = {
   drawerPanel: $("drawer-panel"),
   ftInputGain: $<HTMLInputElement>("ft-input-gain"),
   ftInputGainVal: $("ft-input-gain-val"),
+  ftSpectral: $<HTMLInputElement>("ft-spectral"),
+  ftSpectralVal: $("ft-spectral-val"),
+  ftAgcToggle: $<HTMLInputElement>("ft-agc-toggle"),
+  ftAgcHint: $("ft-agc-hint"),
+  ftLpfToggle: $<HTMLInputElement>("ft-lpf-toggle"),
+  ftLivingToggle: $<HTMLInputElement>("ft-living-toggle"),
+  ftLivingThrReadout: $("ft-living-thr-readout"),
+  ftHold: $<HTMLInputElement>("ft-hold"),
+  ftHoldVal: $("ft-hold-val"),
   ftRnnoiseToggle: $<HTMLInputElement>("ft-rnnoise-toggle"),
   ftRnnoiseMixGroup: $("ft-rnnoise-mix-group"),
   ftRnnoise: $<HTMLInputElement>("ft-rnnoise"),
@@ -285,6 +298,18 @@ function renderSettings() {
   els.ftInputGain.value = String(p.input_gain_db);
   els.ftInputGainVal.textContent = `${p.input_gain_db >= 0 ? "+" : ""}${p.input_gain_db.toFixed(1)} dB`;
 
+  const specPct = Math.round((p.spectral_strength ?? 0.72) * 100);
+  els.ftSpectral.value = String(specPct);
+  els.ftSpectralVal.textContent = `${specPct}%`;
+
+  els.ftAgcToggle.checked = p.auto_level_enabled ?? true;
+  els.ftLpfToggle.checked = p.de_hiss_lpf_enabled ?? true;
+  els.ftLivingToggle.checked = p.living_auto_threshold ?? true;
+
+  const holdMs = Math.round(p.hold_ms ?? 220);
+  els.ftHold.value = String(holdMs);
+  els.ftHoldVal.textContent = `${holdMs} ms`;
+
   els.ftRnnoiseToggle.checked = p.rnnoise_enabled;
   els.ftRnnoiseMixGroup.classList.toggle("disabled", !p.rnnoise_enabled);
   const rnnPct = Math.round(p.rnnoise_strength * 100);
@@ -371,6 +396,41 @@ function renderMeters(m: MeterSnapshot) {
   els.nrPill.classList.toggle("hidden", !nrActive);
   if (nrActive) {
     els.nrPill.textContent = `-${m.noise_reduction_db.toFixed(0)} dB`;
+  }
+
+  // Update Living Calibration pill & live readouts.
+  if (m.calibration_active) {
+    const secsLeft = Math.max(1, Math.ceil((1 - m.calibration_progress) * 2));
+    els.calibrateBtn.classList.add("calibrating");
+    els.calibrateBtn.classList.remove("calibrated");
+    els.calBtnLabel.textContent = `Stay quiet… ${secsLeft}s`;
+    els.calMeta.textContent = `${Math.round(m.calibration_progress * 100)}%`;
+    els.resetCalBtn.classList.add("hidden");
+  } else if (m.calibrated) {
+    els.calibrateBtn.classList.remove("calibrating");
+    els.calibrateBtn.classList.add("calibrated");
+    els.calBtnLabel.textContent = "Re-calibrate (2s)";
+    const floorStr = m.noise_floor_db > -90 ? `${Math.round(m.noise_floor_db)} dB floor` : "Calibrated";
+    els.calMeta.textContent = floorStr;
+    els.resetCalBtn.classList.remove("hidden");
+  } else {
+    els.calibrateBtn.classList.remove("calibrating", "calibrated");
+    els.calBtnLabel.textContent = "Calibrate Noise (2s)";
+    els.calMeta.textContent =
+      m.noise_floor_db > -88 ? `Auto · ${Math.round(m.noise_floor_db)} dB` : "Auto-adapting";
+    els.resetCalBtn.classList.add("hidden");
+  }
+
+  if (settings?.dsp_params.living_auto_threshold) {
+    els.ftLivingThrReadout.textContent = `Live threshold: ${Math.round(m.adapted_threshold_db)} dB (≥14 dB below voice)`;
+  } else {
+    els.ftLivingThrReadout.textContent = "Manual threshold mode";
+  }
+
+  if (settings?.dsp_params.auto_level_enabled && Math.abs(m.auto_gain_db) >= 0.3) {
+    els.ftAgcHint.textContent = `Speech boost: ${m.auto_gain_db >= 0 ? "+" : ""}${m.auto_gain_db.toFixed(1)} dB (silence untouched)`;
+  } else {
+    els.ftAgcHint.textContent = "Lifts quiet speech only · never boosts hiss";
   }
 
   const rateLabel = status?.input_rate
@@ -521,6 +581,20 @@ function wireEvents() {
   els.refreshBtn.addEventListener("click", () => void refreshDevices());
   els.quitBtn.addEventListener("click", () => {
     void invoke("quit_app");
+  });
+
+  els.calibrateBtn.addEventListener("click", () => {
+    invoke("calibrate_noise_floor").catch((err) => {
+      localError = String(err);
+      renderStatus();
+    });
+  });
+
+  els.resetCalBtn.addEventListener("click", () => {
+    invoke("reset_noise_calibration").catch((err) => {
+      localError = String(err);
+      renderStatus();
+    });
   });
 
   document.addEventListener("keydown", (ev) => {
@@ -702,6 +776,36 @@ function wireEvents() {
     scheduleDspSave();
   });
 
+  els.ftSpectral.addEventListener("input", () => {
+    if (!settings) return;
+    settings.dsp_params.spectral_strength = Number(els.ftSpectral.value) / 100;
+    markCustomAndSave();
+  });
+
+  els.ftAgcToggle.addEventListener("change", () => {
+    if (!settings) return;
+    settings.dsp_params.auto_level_enabled = els.ftAgcToggle.checked;
+    markCustomAndSave();
+  });
+
+  els.ftLpfToggle.addEventListener("change", () => {
+    if (!settings) return;
+    settings.dsp_params.de_hiss_lpf_enabled = els.ftLpfToggle.checked;
+    markCustomAndSave();
+  });
+
+  els.ftLivingToggle.addEventListener("change", () => {
+    if (!settings) return;
+    settings.dsp_params.living_auto_threshold = els.ftLivingToggle.checked;
+    markCustomAndSave();
+  });
+
+  els.ftHold.addEventListener("input", () => {
+    if (!settings) return;
+    settings.dsp_params.hold_ms = Number(els.ftHold.value);
+    markCustomAndSave();
+  });
+
   els.ftRnnoiseToggle.addEventListener("change", () => {
     if (!settings) return;
     settings.dsp_params.rnnoise_enabled = els.ftRnnoiseToggle.checked;
@@ -737,9 +841,13 @@ function wireEvents() {
     if (!settings) return;
     const defaults = cloneAtkDefaults();
     settings.dsp_params.expander_mode = "atk_dual";
-    settings.dsp_params.atk_before_rnnoise = true;
+    settings.dsp_params.atk_before_rnnoise = false;
     settings.dsp_params.rnnoise_enabled = true;
     settings.dsp_params.rnnoise_strength = 1.0;
+    settings.dsp_params.spectral_strength = 0.82;
+    settings.dsp_params.living_auto_threshold = true;
+    settings.dsp_params.auto_level_enabled = true;
+    settings.dsp_params.hold_ms = 190;
     settings.dsp_params.atk_stage1 = defaults.atk_stage1;
     settings.dsp_params.atk_stage2 = defaults.atk_stage2;
     settings.preset = "atk";

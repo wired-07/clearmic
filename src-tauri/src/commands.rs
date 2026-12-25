@@ -540,3 +540,23 @@ pub fn set_autostart_enabled(enabled: bool, app: AppHandle) -> Result<bool, Stri
     }
     autolaunch.is_enabled().map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub fn calibrate_noise_floor(state: State<'_, AppState>) -> Result<(), String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    engine.calibrate_noise_floor();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reset_noise_calibration(state: State<'_, AppState>) -> Result<(), String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    engine.reset_noise_calibration();
+    Ok(())
+}

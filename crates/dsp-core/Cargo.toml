@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 nnnoiseless = { workspace = true }
+realfft = { workspace = true }
 serde = { workspace = true }

@@ -694,6 +694,90 @@ body.platform-macos .topbar {
   pointer-events: none;
 }
 
+/* Living Calibration Strip */
+.cal-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.cal-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--control);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 999px;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.cal-btn:hover {
+  background: #48484a;
+}
+
+.cal-btn.calibrating {
+  background: rgba(10, 132, 255, 0.22);
+  border-color: rgba(10, 132, 255, 0.45);
+  color: #cfe7ff;
+}
+
+.cal-btn.calibrated {
+  background: var(--green-dim);
+  border-color: rgba(48, 209, 88, 0.34);
+  color: #d8fbe1;
+}
+
+.cal-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+
+.cal-btn.calibrating .cal-dot {
+  background: var(--blue);
+  box-shadow: 0 0 6px rgba(10, 132, 255, 0.75);
+}
+
+.cal-btn.calibrated .cal-dot {
+  background: var(--green);
+  box-shadow: 0 0 6px rgba(48, 209, 88, 0.65);
+}
+
+.cal-meta {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+body.platform-macos .cal-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+body.platform-macos .cal-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+body.platform-macos .cal-btn.calibrating {
+  background: rgba(10, 132, 255, 0.26);
+  border-color: rgba(10, 132, 255, 0.5);
+}
+
+body.platform-macos .cal-btn.calibrated {
+  background: rgba(48, 209, 88, 0.2);
+  border-color: rgba(48, 209, 88, 0.38);
+}
+
 /* -------------------------------------------------------------------------
  * macOS Menu-Bar Popover — Apple Liquid Glass Layer
  * (Windows/Linux keep the solid dark Control Center theme above.)

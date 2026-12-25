@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/wired-07/clearmic.git"
-VERSION="0.1.0"
+VERSION="0.2.0"
 
 finish() {
   local code=$?
@@ -110,6 +110,7 @@ if [ ! -d "$APP_PATH" ]; then
   APP_PATH="src-tauri/target/${RUST_TARGET}/release/bundle/macos/ClearMic.app"
 fi
 
+VERSION="$(node -p "require('./package.json').version")"
 OUT_PKG="$HOME/Desktop/ClearMic-${VERSION}-${ARCH}.pkg"
 echo "[6/6] Packaging installer: $OUT_PKG"
 ./installer/build-pkg.sh \

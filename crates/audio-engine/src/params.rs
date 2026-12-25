@@ -128,6 +128,11 @@ pub struct SharedParams {
     rnnoise_enabled: AtomicBool,
     input_gain_db: AtomicU32,
     rnnoise_strength: AtomicU32,
+    spectral_strength: AtomicU32,
+    de_hiss_lpf_enabled: AtomicBool,
+    auto_level_enabled: AtomicBool,
+    living_auto_threshold: AtomicBool,
+    hold_ms: AtomicU32,
     vad_threshold: AtomicU32,
     vad_grace_ms: AtomicU32,
     expander_threshold_db: AtomicU32,
@@ -138,6 +143,9 @@ pub struct SharedParams {
     atk_before_rnnoise: AtomicBool,
     atk_stage1: AtomicAtkStage,
     atk_stage2: AtomicAtkStage,
+
+    calibrate_epoch: AtomicU64,
+    reset_calibration_epoch: AtomicU64,
 
     monitor_enabled: AtomicBool,
     monitor_volume: AtomicU32,
@@ -152,6 +160,11 @@ impl SharedParams {
             rnnoise_enabled: AtomicBool::new(initial.rnnoise_enabled),
             input_gain_db: AtomicU32::new(initial.input_gain_db.to_bits()),
             rnnoise_strength: AtomicU32::new(initial.rnnoise_strength.to_bits()),
+            spectral_strength: AtomicU32::new(initial.spectral_strength.to_bits()),
+            de_hiss_lpf_enabled: AtomicBool::new(initial.de_hiss_lpf_enabled),
+            auto_level_enabled: AtomicBool::new(initial.auto_level_enabled),
+            living_auto_threshold: AtomicBool::new(initial.living_auto_threshold),
+            hold_ms: AtomicU32::new(initial.hold_ms.to_bits()),
             vad_threshold: AtomicU32::new(initial.vad_threshold.to_bits()),
             vad_grace_ms: AtomicU32::new(initial.vad_grace_ms.to_bits()),
             expander_threshold_db: AtomicU32::new(initial.expander_threshold_db.to_bits()),
@@ -165,6 +178,8 @@ impl SharedParams {
             atk_before_rnnoise: AtomicBool::new(initial.atk_before_rnnoise),
             atk_stage1: AtomicAtkStage::new(initial.atk_stage1),
             atk_stage2: AtomicAtkStage::new(initial.atk_stage2),
+            calibrate_epoch: AtomicU64::new(0),
+            reset_calibration_epoch: AtomicU64::new(0),
             monitor_enabled: AtomicBool::new(false),
             monitor_volume: AtomicU32::new(1.0_f32.to_bits()),
             monitor_mode: AtomicU8::new(MonitorMode::Processed.as_u8()),
@@ -182,6 +197,16 @@ impl SharedParams {
             .store(p.input_gain_db.clamp(-24.0, 24.0).to_bits(), Ordering::Relaxed);
         self.rnnoise_strength
             .store(p.rnnoise_strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.spectral_strength
+            .store(p.spectral_strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.de_hiss_lpf_enabled
+            .store(p.de_hiss_lpf_enabled, Ordering::Relaxed);
+        self.auto_level_enabled
+            .store(p.auto_level_enabled, Ordering::Relaxed);
+        self.living_auto_threshold
+            .store(p.living_auto_threshold, Ordering::Relaxed);
+        self.hold_ms
+            .store(p.hold_ms.clamp(0.0, 500.0).to_bits(), Ordering::Relaxed);
         self.vad_threshold
             .store(p.vad_threshold.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         self.vad_grace_ms
@@ -220,6 +245,11 @@ impl SharedParams {
             rnnoise_enabled: self.rnnoise_enabled.load(Ordering::Relaxed),
             input_gain_db: f32::from_bits(self.input_gain_db.load(Ordering::Relaxed)),
             rnnoise_strength: f32::from_bits(self.rnnoise_strength.load(Ordering::Relaxed)),
+            spectral_strength: f32::from_bits(self.spectral_strength.load(Ordering::Relaxed)),
+            de_hiss_lpf_enabled: self.de_hiss_lpf_enabled.load(Ordering::Relaxed),
+            auto_level_enabled: self.auto_level_enabled.load(Ordering::Relaxed),
+            living_auto_threshold: self.living_auto_threshold.load(Ordering::Relaxed),
+            hold_ms: f32::from_bits(self.hold_ms.load(Ordering::Relaxed)),
             vad_threshold: f32::from_bits(self.vad_threshold.load(Ordering::Relaxed)),
             vad_grace_ms: f32::from_bits(self.vad_grace_ms.load(Ordering::Relaxed)),
             expander_threshold_db: f32::from_bits(
@@ -299,6 +329,26 @@ impl SharedParams {
     pub fn direct_raw_monitor(&self) -> bool {
         self.direct_raw_monitor.load(Ordering::Relaxed)
     }
+
+    #[inline]
+    pub fn trigger_calibration(&self) {
+        self.calibrate_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn calibration_epoch(&self) -> u64 {
+        self.calibrate_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn trigger_reset_calibration(&self) {
+        self.reset_calibration_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn reset_calibration_epoch(&self) -> u64 {
+        self.reset_calibration_epoch.load(Ordering::Acquire)
+    }
 }
 
 impl Default for SharedParams {
@@ -313,6 +363,12 @@ pub struct SharedMeters {
     output_db: AtomicU32,
     noise_reduction_db: AtomicU32,
     vad_prob: AtomicU32,
+    noise_floor_db: AtomicU32,
+    adapted_threshold_db: AtomicU32,
+    auto_gain_db: AtomicU32,
+    calibration_active: AtomicBool,
+    calibration_progress: AtomicU32,
+    calibrated: AtomicBool,
 
     input_heartbeat_frames: AtomicU64,
     discord_heartbeat_frames: AtomicU64,
@@ -336,6 +392,12 @@ impl SharedMeters {
             output_db: AtomicU32::new((-96.0_f32).to_bits()),
             noise_reduction_db: AtomicU32::new(0.0_f32.to_bits()),
             vad_prob: AtomicU32::new(0.0_f32.to_bits()),
+            noise_floor_db: AtomicU32::new((-96.0_f32).to_bits()),
+            adapted_threshold_db: AtomicU32::new((-44.0_f32).to_bits()),
+            auto_gain_db: AtomicU32::new(0.0_f32.to_bits()),
+            calibration_active: AtomicBool::new(false),
+            calibration_progress: AtomicU32::new(0.0_f32.to_bits()),
+            calibrated: AtomicBool::new(false),
             input_heartbeat_frames: AtomicU64::new(0),
             discord_heartbeat_frames: AtomicU64::new(0),
             monitor_heartbeat_frames: AtomicU64::new(0),
@@ -364,6 +426,18 @@ impl SharedMeters {
             .store(next_nr.to_bits(), Ordering::Relaxed);
         self.vad_prob
             .store(frame.vad_prob.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.noise_floor_db
+            .store(frame.noise_floor_db.to_bits(), Ordering::Relaxed);
+        self.adapted_threshold_db
+            .store(frame.adapted_threshold_db.to_bits(), Ordering::Relaxed);
+        self.auto_gain_db
+            .store(frame.auto_gain_db.to_bits(), Ordering::Relaxed);
+        self.calibration_active
+            .store(frame.calibration_active, Ordering::Relaxed);
+        self.calibration_progress
+            .store(frame.calibration_progress.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.calibrated
+            .store(frame.calibrated, Ordering::Relaxed);
     }
 
     #[inline]
@@ -375,6 +449,12 @@ impl SharedMeters {
         self.noise_reduction_db
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.vad_prob.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.noise_floor_db
+            .store((-96.0_f32).to_bits(), Ordering::Relaxed);
+        self.auto_gain_db.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.calibration_active.store(false, Ordering::Relaxed);
+        self.calibration_progress
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -484,6 +564,12 @@ impl SharedMeters {
             output_db: f32::from_bits(self.output_db.load(Ordering::Relaxed)),
             noise_reduction_db: f32::from_bits(self.noise_reduction_db.load(Ordering::Relaxed)),
             vad_prob: f32::from_bits(self.vad_prob.load(Ordering::Relaxed)),
+            noise_floor_db: f32::from_bits(self.noise_floor_db.load(Ordering::Relaxed)),
+            adapted_threshold_db: f32::from_bits(self.adapted_threshold_db.load(Ordering::Relaxed)),
+            auto_gain_db: f32::from_bits(self.auto_gain_db.load(Ordering::Relaxed)),
+            calibration_active: self.calibration_active.load(Ordering::Relaxed),
+            calibration_progress: f32::from_bits(self.calibration_progress.load(Ordering::Relaxed)),
+            calibrated: self.calibrated.load(Ordering::Relaxed),
             input_overruns,
             discord_underruns,
             monitor_underruns,
@@ -508,6 +594,12 @@ pub struct MeterSnapshot {
     pub output_db: f32,
     pub noise_reduction_db: f32,
     pub vad_prob: f32,
+    pub noise_floor_db: f32,
+    pub adapted_threshold_db: f32,
+    pub auto_gain_db: f32,
+    pub calibration_active: bool,
+    pub calibration_progress: f32,
+    pub calibrated: bool,
     pub input_overruns: u64,
     pub discord_underruns: u64,
     pub monitor_underruns: u64,

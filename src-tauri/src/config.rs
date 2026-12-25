@@ -6,10 +6,14 @@ use dsp_core::{DspParams, Preset};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+/// Current settings schema version (v2 = Living Hybrid DSP presets).
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
 /// Persisted user configuration stored at `<app_config_dir>/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub settings_version: u32,
     pub input_device: Option<DeviceRef>,
     pub discord_output_device: Option<DeviceRef>,
     pub monitor_output_device: Option<DeviceRef>,
@@ -25,6 +29,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             input_device: None,
             discord_output_device: None,
             monitor_output_device: None,
@@ -57,6 +62,24 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
         return AppSettings::default();
     };
     let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+    let mut migrated = false;
+    if settings.settings_version < CURRENT_SETTINGS_VERSION {
+        // Migrate v0.1.x settings cleanly onto the new Living Hybrid preset curves
+        // while preserving the user's devices, input gain, and on/off toggles.
+        let keep_clean = settings.clean_voice_enabled;
+        let keep_gain = settings.dsp_params.input_gain_db;
+        let target_preset = if settings.preset == Preset::Custom {
+            Preset::Balanced
+        } else {
+            settings.preset
+        };
+        let mut upgraded = target_preset.params();
+        upgraded.clean_voice_enabled = keep_clean;
+        upgraded.input_gain_db = keep_gain;
+        settings.dsp_params = upgraded;
+        settings.settings_version = CURRENT_SETTINGS_VERSION;
+        migrated = true;
+    }
     settings.buffer_size = sanitize_buffer_size(settings.buffer_size);
     settings.monitor_volume = if settings.monitor_volume.is_finite() {
         settings.monitor_volume.clamp(0.0, 1.5)
@@ -64,6 +87,9 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
         1.0
     };
     settings.dsp_params.clean_voice_enabled = settings.clean_voice_enabled;
+    if migrated {
+        let _ = save_settings(app, &settings);
+    }
     settings
 }
 

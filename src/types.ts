@@ -47,6 +47,11 @@ export interface DspParams {
   rnnoise_enabled: boolean;
   input_gain_db: number;
   rnnoise_strength: number;
+  spectral_strength: number;
+  de_hiss_lpf_enabled: boolean;
+  auto_level_enabled: boolean;
+  living_auto_threshold: boolean;
+  hold_ms: number;
   vad_threshold: number;
   vad_grace_ms: number;
   expander_threshold_db: number;
@@ -93,6 +98,12 @@ export interface MeterSnapshot {
   output_db: number;
   noise_reduction_db: number;
   vad_prob: number;
+  noise_floor_db: number;
+  adapted_threshold_db: number;
+  auto_gain_db: number;
+  calibration_active: boolean;
+  calibration_progress: number;
+  calibrated: boolean;
   input_overruns: number;
   discord_underruns: number;
   monitor_underruns: number;

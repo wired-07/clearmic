@@ -135,6 +135,8 @@ pub fn spawn_worker(cfg: WorkerConfig) -> Result<WorkerHandle, String> {
             let shared_meters = cfg.shared_meters;
 
             let mut dsp_chain = DspChain::new();
+            let mut last_cal_epoch = shared_params.calibration_epoch();
+            let mut last_reset_cal_epoch = shared_params.reset_calibration_epoch();
             let mut frame_480 = [0.0_f32; RNNOISE_FRAME_SIZE];
             let mut frame_fill = 0usize;
             let mut in_scratch = [0.0_f32; 512];
@@ -153,6 +155,18 @@ pub fn spawn_worker(cfg: WorkerConfig) -> Result<WorkerHandle, String> {
                     // Send replaced monitor handles back to control thread to avoid
                     // deallocating on the DSP hot thread.
                     let _ = monitor_garbage_prod.try_push(old_mon);
+                }
+
+                // Apply lock-free calibration start / reset requests from UI.
+                let cal_ep = shared_params.calibration_epoch();
+                if cal_ep != last_cal_epoch {
+                    last_cal_epoch = cal_ep;
+                    dsp_chain.start_calibration();
+                }
+                let reset_ep = shared_params.reset_calibration_epoch();
+                if reset_ep != last_reset_cal_epoch {
+                    last_reset_cal_epoch = reset_ep;
+                    dsp_chain.reset_calibration();
                 }
 
                 let drained = input_cons.pop_slice(&mut in_scratch);

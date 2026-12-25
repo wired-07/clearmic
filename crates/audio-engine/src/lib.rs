@@ -180,6 +180,16 @@ impl AudioEngine {
         self.shared_meters.snapshot()
     }
 
+    /// Triggers a lock-free 2-second noise-floor calibration on the active DSP worker.
+    pub fn calibrate_noise_floor(&self) {
+        self.shared_params.trigger_calibration();
+    }
+
+    /// Clears any locked calibration fingerprint and returns to pure auto-tracking.
+    pub fn reset_noise_calibration(&self) {
+        self.shared_params.trigger_reset_calibration();
+    }
+
     pub fn status(&self) -> EngineStatus {
         let resampling_active = self
             .input_rate

@@ -95,6 +95,17 @@
           <button type="button" class="seg-btn" data-preset="strong">Strong</button>
           <button type="button" class="seg-btn" data-preset="atk">ATK</button>
         </div>
+
+        <div class="cal-row" id="cal-row">
+          <button type="button" class="cal-btn" id="calibrate-btn" title="Stay silent for 2 seconds to lock an exact hiss profile for this mic">
+            <span class="cal-dot" id="cal-dot"></span>
+            <span id="cal-btn-label">Calibrate Noise (2s)</span>
+          </button>
+          <span class="cal-meta" id="cal-meta">Auto-adapting</span>
+          <button type="button" class="icon-btn icon-btn-ghost hidden" id="reset-cal-btn" title="Reset calibration to auto" aria-label="Reset calibration">
+            ×
+          </button>
+        </div>
       </section>
 
       <!-- 3. Self-Monitoring -->
@@ -194,6 +205,55 @@
               <span class="slider-value" id="ft-input-gain-val">0.0 dB</span>
             </div>
             <input type="range" id="ft-input-gain" class="range" min="-12" max="18" step="0.5" value="0" />
+          </div>
+
+          <div class="field-group">
+            <div class="slider-header">
+              <label class="field-label" for="ft-spectral">Spectral De-Hiss (481-bin)</label>
+              <span class="slider-value" id="ft-spectral-val">72%</span>
+            </div>
+            <input type="range" id="ft-spectral" class="range" min="0" max="100" step="1" value="72" />
+          </div>
+
+          <div class="drawer-row">
+            <div class="card-heading">
+              <span class="field-label">Auto-Level Voice (AGC)</span>
+              <span class="field-hint-inline" id="ft-agc-hint">Lifts quiet speech only · never boosts hiss</span>
+            </div>
+            <label class="switch switch-sm" aria-label="Toggle Auto-Level Voice">
+              <input type="checkbox" id="ft-agc-toggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="drawer-row">
+            <div class="card-heading">
+              <span class="field-label">14 kHz Ultrasonic De-Hiss</span>
+              <span class="field-hint-inline">Rolls off harsh preamp sizzle above 14 kHz</span>
+            </div>
+            <label class="switch switch-sm" aria-label="Toggle 14 kHz Ultrasonic De-Hiss">
+              <input type="checkbox" id="ft-lpf-toggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="drawer-row">
+            <div class="card-heading">
+              <span class="field-label">Living Auto-Threshold</span>
+              <span class="field-hint-inline" id="ft-living-thr-readout">Self-adapts ≥14 dB below your voice</span>
+            </div>
+            <label class="switch switch-sm" aria-label="Toggle Living Auto-Threshold">
+              <input type="checkbox" id="ft-living-toggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="field-group">
+            <div class="slider-header">
+              <label class="field-label" for="ft-hold">Speech Hold Time</label>
+              <span class="slider-value" id="ft-hold-val">220 ms</span>
+            </div>
+            <input type="range" id="ft-hold" class="range" min="0" max="400" step="10" value="220" />
           </div>
 
           <div class="drawer-row">

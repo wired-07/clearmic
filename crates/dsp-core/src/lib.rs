@@ -1,25 +1,32 @@
-//! Pure Rust real-time DSP chain for ClearMic.
+//! Pure Rust real-time Living Hybrid DSP chain for ClearMic.
 //!
-//! Processing order (at 48 kHz, 480-sample / 10 ms frames):
-//! 1. Input gain (and non-finite sanitization) + input level measurement
-//! 2. 80 Hz 2nd-order Butterworth high-pass filter
-//! 3. Optional RNNoise denoiser (`nnnoiseless`) with sample-exact phase-aligned wet/dry mix
-//!    (bypassed completely in `Light` preset for 100% natural voice)
-//! 4. Smooth musical downward expander (28 ms RMS follower, 8 dB soft knee)
-//! 5. Soft limiter / safety clip (`<= 0 dBFS`)
-//! 6. Output level & noise-reduction activity measurement
+//! Processing order (at 48 kHz, 480-sample / 10 ms frames, zero-alloc RT loop):
+//! 1. Input gain (and non-finite sanitization) + input RMS measurement
+//! 2. 80 Hz Butterworth HPF + optional 14 kHz ultrasonic de-hiss Butterworth LPF
+//! 3. High-resolution 481-bin Adaptive STFT Spectral MMSE-LSA Suppressor
+//!    (auto-tracks stationary preamp hiss + supports 1-click 2-second calibration)
+//! 4. Optional pre-leveled phase-aligned RNNoise neural core (100% clean, zero dry hiss leak)
+//! 5. Living Self-Adapting Hybrid ATK / Smooth Expander (tracks residual noise floor &
+//!    speech level so thresholds stay >= 14 dB below voice, with hold + VAD assist)
+//! 6. Optional Speech-Only Auto-Leveler (lifts quiet speech toward -19 dBFS without
+//!    ever boosting silence or hiss)
+//! 7. Soft limiter / safety clip (`<= 0 dBFS`)
 
 pub mod atk_expander;
 pub mod biquad;
 pub mod denoiser;
 pub mod expander;
+pub mod leveler;
 pub mod limiter;
+pub mod spectral;
 
-pub use atk_expander::{AtkExpander, AtkExpanderParams};
-pub use biquad::BiquadHpf;
+pub use atk_expander::{AtkExpander, AtkExpanderParams, LivingFloorTracker};
+pub use biquad::{BiquadHpf, BiquadLpf};
 pub use denoiser::{Denoiser, DenoiserFrameInfo, RNNOISE_DELAY_SAMPLES, RNNOISE_FRAME_SIZE};
 pub use expander::DownwardExpander;
+pub use leveler::SpeechAutoLeveler;
 pub use limiter::SoftLimiter;
+pub use spectral::{SpectralDenoiser, SpectralFrameInfo, CALIBRATION_FRAMES};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,12 +36,35 @@ pub const DSP_SAMPLE_RATE: u32 = 48_000;
 /// High-pass cutoff frequency to remove desk thumps and sub-rumble.
 pub const HPF_CUTOFF_HZ: f32 = 80.0;
 
+/// Ultrasonic low-pass cutoff frequency to roll off harsh headset preamp hiss (14–24 kHz).
+pub const LPF_DEHISS_HZ: f32 = 14_000.0;
+
 fn default_rnnoise_enabled() -> bool {
     true
 }
 
 fn default_atk_before_rnnoise() -> bool {
+    false
+}
+
+fn default_spectral_strength() -> f32 {
+    0.72
+}
+
+fn default_de_hiss_lpf_enabled() -> bool {
     true
+}
+
+fn default_auto_level_enabled() -> bool {
+    true
+}
+
+fn default_living_auto_threshold() -> bool {
+    true
+}
+
+fn default_hold_ms() -> f32 {
+    220.0
 }
 
 /// Selects between the single smooth musical expander and dual AudioTK expanders.
@@ -81,7 +111,7 @@ pub enum Preset {
 }
 
 impl Preset {
-    /// Returns the DSP parameters corresponding to this preset.
+    /// Returns the Living Hybrid DSP parameters corresponding to this preset.
     ///
     /// For `Custom`, returns the `Balanced` baseline.
     pub fn params(self) -> DspParams {
@@ -91,62 +121,120 @@ impl Preset {
                 rnnoise_enabled: false,
                 input_gain_db: 0.0,
                 rnnoise_strength: 0.0,
+                spectral_strength: 0.0,
+                de_hiss_lpf_enabled: true,
+                auto_level_enabled: false,
+                living_auto_threshold: true,
+                hold_ms: 240.0,
                 vad_threshold: 0.35,
                 vad_grace_ms: 180.0,
                 expander_threshold_db: -46.0,
                 expander_ratio: 2.5,
-                expander_attack_ms: 8.0,
+                expander_attack_ms: 4.0,
                 expander_release_ms: 180.0,
-                expander_mode: ExpanderMode::Standard,
-                atk_before_rnnoise: true,
-                atk_stage1: AtkExpanderParams::stage1_default(),
-                atk_stage2: AtkExpanderParams::stage2_default(),
+                expander_mode: ExpanderMode::AtkDual,
+                atk_before_rnnoise: false,
+                atk_stage1: AtkExpanderParams {
+                    enabled: true,
+                    attack_ms: 2.0,
+                    release_ms: 100.0,
+                    threshold_db: -48.0,
+                    slope: 4.0,
+                    softness: 1.0,
+                },
+                atk_stage2: AtkExpanderParams {
+                    enabled: false,
+                    ..AtkExpanderParams::stage2_default()
+                },
             },
             Preset::Balanced | Preset::Custom => DspParams {
                 clean_voice_enabled: true,
                 rnnoise_enabled: true,
                 input_gain_db: 0.0,
-                rnnoise_strength: 0.90,
+                rnnoise_strength: 1.00,
+                spectral_strength: 0.72,
+                de_hiss_lpf_enabled: true,
+                auto_level_enabled: true,
+                living_auto_threshold: true,
+                hold_ms: 220.0,
                 vad_threshold: 0.35,
                 vad_grace_ms: 180.0,
                 expander_threshold_db: -42.0,
                 expander_ratio: 4.0,
-                expander_attack_ms: 8.0,
-                expander_release_ms: 135.0,
-                expander_mode: ExpanderMode::Standard,
-                atk_before_rnnoise: true,
-                atk_stage1: AtkExpanderParams::stage1_default(),
-                atk_stage2: AtkExpanderParams::stage2_default(),
+                expander_attack_ms: 4.0,
+                expander_release_ms: 140.0,
+                expander_mode: ExpanderMode::AtkDual,
+                atk_before_rnnoise: false,
+                atk_stage1: AtkExpanderParams {
+                    enabled: true,
+                    attack_ms: 2.0,
+                    release_ms: 95.0,
+                    threshold_db: -44.0,
+                    slope: 6.5,
+                    softness: 0.92,
+                },
+                atk_stage2: AtkExpanderParams {
+                    enabled: true,
+                    attack_ms: 6.0,
+                    release_ms: 100.0,
+                    threshold_db: -42.0,
+                    slope: 3.5,
+                    softness: 1.0,
+                },
             },
             Preset::Strong => DspParams {
                 clean_voice_enabled: true,
                 rnnoise_enabled: true,
                 input_gain_db: 0.0,
                 rnnoise_strength: 1.00,
+                spectral_strength: 0.95,
+                de_hiss_lpf_enabled: true,
+                auto_level_enabled: true,
+                living_auto_threshold: true,
+                hold_ms: 200.0,
                 vad_threshold: 0.35,
                 vad_grace_ms: 180.0,
                 expander_threshold_db: -40.0,
                 expander_ratio: 4.5,
-                expander_attack_ms: 8.0,
+                expander_attack_ms: 3.0,
                 expander_release_ms: 130.0,
-                expander_mode: ExpanderMode::Standard,
-                atk_before_rnnoise: true,
-                atk_stage1: AtkExpanderParams::stage1_default(),
-                atk_stage2: AtkExpanderParams::stage2_default(),
+                expander_mode: ExpanderMode::AtkDual,
+                atk_before_rnnoise: false,
+                atk_stage1: AtkExpanderParams {
+                    enabled: true,
+                    attack_ms: 2.0,
+                    release_ms: 85.0,
+                    threshold_db: -42.0,
+                    slope: 9.0,
+                    softness: 0.85,
+                },
+                atk_stage2: AtkExpanderParams {
+                    enabled: true,
+                    attack_ms: 5.0,
+                    release_ms: 100.0,
+                    threshold_db: -40.0,
+                    slope: 4.5,
+                    softness: 0.95,
+                },
             },
             Preset::Atk => DspParams {
                 clean_voice_enabled: true,
                 rnnoise_enabled: true,
                 input_gain_db: 0.0,
                 rnnoise_strength: 1.00,
+                spectral_strength: 0.82,
+                de_hiss_lpf_enabled: true,
+                auto_level_enabled: true,
+                living_auto_threshold: true,
+                hold_ms: 190.0,
                 vad_threshold: 0.35,
                 vad_grace_ms: 180.0,
                 expander_threshold_db: -42.0,
                 expander_ratio: 4.0,
-                expander_attack_ms: 8.0,
+                expander_attack_ms: 3.0,
                 expander_release_ms: 135.0,
                 expander_mode: ExpanderMode::AtkDual,
-                atk_before_rnnoise: true,
+                atk_before_rnnoise: false,
                 atk_stage1: AtkExpanderParams::stage1_default(),
                 atk_stage2: AtkExpanderParams::stage2_default(),
             },
@@ -162,6 +250,16 @@ pub struct DspParams {
     pub rnnoise_enabled: bool,
     pub input_gain_db: f32,
     pub rnnoise_strength: f32,
+    #[serde(default = "default_spectral_strength")]
+    pub spectral_strength: f32,
+    #[serde(default = "default_de_hiss_lpf_enabled")]
+    pub de_hiss_lpf_enabled: bool,
+    #[serde(default = "default_auto_level_enabled")]
+    pub auto_level_enabled: bool,
+    #[serde(default = "default_living_auto_threshold")]
+    pub living_auto_threshold: bool,
+    #[serde(default = "default_hold_ms")]
+    pub hold_ms: f32,
     pub vad_threshold: f32,
     pub vad_grace_ms: f32,
     pub expander_threshold_db: f32,
@@ -191,43 +289,79 @@ pub struct MeterFrame {
     pub output_db: f32,
     pub noise_reduction_db: f32,
     pub vad_prob: f32,
+    pub noise_floor_db: f32,
+    pub adapted_threshold_db: f32,
+    pub auto_gain_db: f32,
+    pub calibration_active: bool,
+    pub calibration_progress: f32,
+    pub calibrated: bool,
 }
 
-/// Complete real-time voice-cleaning DSP chain operating at 48 kHz.
+/// Complete real-time Living Hybrid voice-cleaning DSP chain operating at 48 kHz.
 pub struct DspChain {
     hpf: BiquadHpf,
+    lpf: BiquadLpf,
+    spectral: SpectralDenoiser,
     denoiser: Denoiser,
+    living_floor: LivingFloorTracker,
     expander: DownwardExpander,
     atk_stage1: AtkExpander,
     atk_stage2: AtkExpander,
+    leveler: SpeechAutoLeveler,
+    last_vad_prob: f32,
     was_rnnoise_active: bool,
+    was_spectral_active: bool,
     was_atk_mode: bool,
 }
 
 impl DspChain {
-    /// Creates a new DSP chain initialized for 48 kHz mono audio.
+    /// Creates a new Living Hybrid DSP chain initialized for 48 kHz mono audio.
     pub fn new() -> Self {
         let fs = DSP_SAMPLE_RATE as f32;
         Self {
             hpf: BiquadHpf::new(HPF_CUTOFF_HZ, fs),
+            lpf: BiquadLpf::new(LPF_DEHISS_HZ, fs),
+            spectral: SpectralDenoiser::new(),
             denoiser: Denoiser::new(),
+            living_floor: LivingFloorTracker::new(),
             expander: DownwardExpander::new(fs),
             atk_stage1: AtkExpander::new(fs),
             atk_stage2: AtkExpander::new(fs),
+            leveler: SpeechAutoLeveler::new(),
+            last_vad_prob: 0.0,
             was_rnnoise_active: false,
+            was_spectral_active: false,
             was_atk_mode: false,
         }
     }
 
-    /// Resets all filter, RNNoise, and expander state.
+    /// Resets all filter, spectral, RNNoise, living tracker, expander, and AGC state.
     pub fn reset(&mut self) {
         self.hpf.reset();
+        self.lpf.reset();
+        self.spectral.reset();
         self.denoiser.reset();
+        self.living_floor.reset();
         self.expander.reset();
         self.atk_stage1.reset();
         self.atk_stage2.reset();
+        self.leveler.reset();
+        self.last_vad_prob = 0.0;
         self.was_rnnoise_active = false;
+        self.was_spectral_active = false;
         self.was_atk_mode = false;
+    }
+
+    /// Starts a 2.0-second noise-floor calibration capture (zero allocations).
+    pub fn start_calibration(&mut self) {
+        self.spectral.start_calibration();
+        self.living_floor.reset();
+    }
+
+    /// Clears any locked calibration fingerprint and returns to pure auto-tracking.
+    pub fn reset_calibration(&mut self) {
+        self.spectral.reset_calibration();
+        self.living_floor.reset();
     }
 
     /// Processes a single 480-sample (10 ms @ 48 kHz) mono frame in place.
@@ -253,23 +387,91 @@ impl DspChain {
 
         let mut noise_reduction_db = 0.0_f32;
         let mut vad_prob = 0.0_f32;
+        let mut adapted_threshold_db = params.expander_threshold_db;
+        let mut auto_gain_db = 0.0_f32;
+        let mut spectral_info = SpectralFrameInfo {
+            reduction_db: 0.0,
+            noise_floor_db: self.spectral.noise_floor_db(),
+            calibration_active: self.spectral.calibration_active(),
+            calibration_progress: self.spectral.calibration_progress(),
+            calibrated: self.spectral.is_calibrated(),
+        };
 
         if params.clean_voice_enabled {
-            // 2. When transitioning from Light (RNNoise bypassed) back to RNNoise,
-            //    clear both the 80 Hz HPF ring-out and RNNoise overlap-add buffers
-            //    (zero heap allocations) so no stale audio or filter tail leaks out.
+            let spectral_active = params.spectral_strength > 1e-4 || self.spectral.calibration_active();
             let rnnoise_active = params.rnnoise_enabled && params.rnnoise_strength > 1e-4;
             let entering_rnnoise = rnnoise_active && !self.was_rnnoise_active;
-            if entering_rnnoise {
+            let entering_spectral = spectral_active && !self.was_spectral_active;
+
+            if entering_rnnoise || entering_spectral {
                 self.hpf.reset();
-                self.denoiser.flush_silence();
-                self.was_rnnoise_active = true;
+                self.lpf.reset();
+                if entering_spectral {
+                    self.spectral.clear_ola();
+                    self.was_spectral_active = true;
+                }
+                if entering_rnnoise {
+                    self.denoiser.flush_silence();
+                    self.was_rnnoise_active = true;
+                }
             }
 
-            // 3. 80 Hz 2nd-order Butterworth high-pass filter.
+            // 2. 80 Hz HPF + optional 14 kHz ultrasonic de-hiss LPF.
             self.hpf.process_block(samples);
+            if params.de_hiss_lpf_enabled {
+                self.lpf.process_block(samples);
+            }
 
-            // 4. Optional dual ATKExpander + RNNoise OR standard RNNoise -> DownwardExpander.
+            // 3. Adaptive 481-bin Spectral MMSE-LSA Pre-Denoiser.
+            let mut spec_nr_db = 0.0_f32;
+            if spectral_active {
+                spectral_info = self.spectral.process_frame(
+                    samples,
+                    params.spectral_strength,
+                    self.last_vad_prob,
+                );
+                spec_nr_db = spectral_info.reduction_db;
+            } else {
+                self.was_spectral_active = false;
+            }
+
+            // 4 & 5. Pre-leveled RNNoise + Living Self-Adapting Hybrid ATK / Smooth Expander.
+            let rnn_nr_db: f32;
+            let mut gate_gr_db = 0.0_f32;
+            let fallback_floor_db = self.living_floor.noise_floor_db();
+
+            let run_rnnoise = |denoiser: &mut Denoiser,
+                               was_active: &mut bool,
+                               buf: &mut [f32; RNNOISE_FRAME_SIZE]|
+             -> (f32, f32) {
+                if rnnoise_active {
+                    let info = denoiser.process_frame(buf, params.rnnoise_strength);
+                    if entering_rnnoise {
+                        for (i, s) in buf.iter_mut().take(48).enumerate() {
+                            *s *= (i as f32 + 1.0) / 48.0;
+                        }
+                    }
+                    (info.vad_prob, info.reduction_db)
+                } else {
+                    *was_active = false;
+                    // Fallback speech likelihood when RNNoise is bypassed (Light mode).
+                    let est_vad = if input_db > (fallback_floor_db + 10.0) {
+                        0.75
+                    } else {
+                        0.0
+                    };
+                    (est_vad, 0.0)
+                }
+            };
+
+            let frame_rms_db = |buf: &[f32; RNNOISE_FRAME_SIZE]| -> f32 {
+                let mut sq = 0.0_f64;
+                for &s in buf.iter() {
+                    sq += (s as f64) * (s as f64);
+                }
+                linear_to_db((sq / RNNOISE_FRAME_SIZE as f64).sqrt() as f32)
+            };
+
             match params.expander_mode {
                 ExpanderMode::AtkDual => {
                     if !self.was_atk_mode {
@@ -278,97 +480,131 @@ impl DspChain {
                         self.was_atk_mode = true;
                     }
 
-                    let mut atk_gr_db = 0.0_f32;
-                    let mut rnn_nr_db = 0.0_f32;
+                    // Margin above residual noise floor scales gently with spectral strength.
+                    let margin1 = 5.5 + 2.0 * params.spectral_strength;
+                    let margin2 = 4.0 + 1.5 * params.spectral_strength;
+                    let max_atten1 = -28.0 - 12.0 * params.spectral_strength;
+                    let max_atten2 = -20.0 - 10.0 * params.spectral_strength;
 
                     if params.atk_before_rnnoise {
-                        // Equalizer APO default: 80 Hz HPF -> ATK 1 -> ATK 2 -> RNNoise
-                        atk_gr_db += self.atk_stage1.process_block(samples, &params.atk_stage1);
-                        atk_gr_db += self.atk_stage2.process_block(samples, &params.atk_stage2);
-                        if rnnoise_active {
-                            let info = self.denoiser.process_frame(samples, params.rnnoise_strength);
-                            if entering_rnnoise {
-                                for (i, s) in samples.iter_mut().take(48).enumerate() {
-                                    *s *= (i as f32 + 1.0) / 48.0;
-                                }
-                            }
-                            vad_prob = info.vad_prob;
-                            rnn_nr_db = info.reduction_db;
+                        // Manual pre-RNNoise order (e.g. Equalizer APO workflow).
+                        let pre_db = frame_rms_db(samples);
+                        self.living_floor.update(pre_db, self.last_vad_prob);
+                        let (t1, t2) = if params.living_auto_threshold {
+                            let dyn1 = self.living_floor.threshold_db(margin1);
+                            let dyn2 = self.living_floor.threshold_db(margin2);
+                            adapted_threshold_db = dyn1;
+                            (Some(dyn1), Some(dyn2))
                         } else {
-                            self.was_rnnoise_active = false;
-                            vad_prob = if input_db > params.atk_stage2.threshold_db {
-                                0.85
-                            } else {
-                                0.0
-                            };
-                        }
+                            adapted_threshold_db = params.atk_stage1.threshold_db;
+                            (None, None)
+                        };
+                        gate_gr_db += self.atk_stage1.process_block_living(
+                            samples,
+                            &params.atk_stage1,
+                            t1,
+                            params.hold_ms,
+                            max_atten1,
+                            self.last_vad_prob,
+                        );
+                        gate_gr_db += self.atk_stage2.process_block_living(
+                            samples,
+                            &params.atk_stage2,
+                            t2,
+                            params.hold_ms,
+                            max_atten2,
+                            self.last_vad_prob,
+                        );
+                        let (v, r) = run_rnnoise(&mut self.denoiser, &mut self.was_rnnoise_active, samples);
+                        vad_prob = v;
+                        rnn_nr_db = r;
                     } else {
-                        // Alternate order: 80 Hz HPF -> RNNoise -> ATK 1 -> ATK 2
-                        if rnnoise_active {
-                            let info = self.denoiser.process_frame(samples, params.rnnoise_strength);
-                            if entering_rnnoise {
-                                for (i, s) in samples.iter_mut().take(48).enumerate() {
-                                    *s *= (i as f32 + 1.0) / 48.0;
-                                }
-                            }
-                            vad_prob = info.vad_prob;
-                            rnn_nr_db = info.reduction_db;
-                        } else {
-                            self.was_rnnoise_active = false;
-                            vad_prob = if input_db > params.atk_stage2.threshold_db {
-                                0.85
-                            } else {
-                                0.0
-                            };
-                        }
-                        atk_gr_db += self.atk_stage1.process_block(samples, &params.atk_stage1);
-                        atk_gr_db += self.atk_stage2.process_block(samples, &params.atk_stage2);
-                    }
+                        // Living Hybrid default: Spectral -> RNNoise -> Living Dual ATK.
+                        let (v, r) = run_rnnoise(&mut self.denoiser, &mut self.was_rnnoise_active, samples);
+                        vad_prob = v;
+                        rnn_nr_db = r;
 
-                    noise_reduction_db = (rnn_nr_db + atk_gr_db).clamp(0.0, 60.0);
+                        let post_db = frame_rms_db(samples);
+                        self.living_floor.update(post_db, vad_prob);
+                        let (t1, t2) = if params.living_auto_threshold {
+                            let dyn1 = self.living_floor.threshold_db(margin1);
+                            let dyn2 = self.living_floor.threshold_db(margin2);
+                            adapted_threshold_db = dyn1;
+                            (Some(dyn1), Some(dyn2))
+                        } else {
+                            adapted_threshold_db = params.atk_stage1.threshold_db;
+                            (None, None)
+                        };
+                        gate_gr_db += self.atk_stage1.process_block_living(
+                            samples,
+                            &params.atk_stage1,
+                            t1,
+                            params.hold_ms,
+                            max_atten1,
+                            vad_prob,
+                        );
+                        gate_gr_db += self.atk_stage2.process_block_living(
+                            samples,
+                            &params.atk_stage2,
+                            t2,
+                            params.hold_ms,
+                            max_atten2,
+                            vad_prob,
+                        );
+                    }
                 }
                 ExpanderMode::Standard => {
                     self.was_atk_mode = false;
-                    let rnn_nr_db = if rnnoise_active {
-                        let info = self.denoiser.process_frame(samples, params.rnnoise_strength);
-                        if entering_rnnoise {
-                            // Gentle 1 ms fade-in avoids any click on transition.
-                            for (i, s) in samples.iter_mut().take(48).enumerate() {
-                                *s *= (i as f32 + 1.0) / 48.0;
-                            }
-                        }
-                        vad_prob = info.vad_prob;
-                        info.reduction_db
+                    let (v, r) = run_rnnoise(&mut self.denoiser, &mut self.was_rnnoise_active, samples);
+                    vad_prob = v;
+                    rnn_nr_db = r;
+
+                    let post_db = frame_rms_db(samples);
+                    self.living_floor.update(post_db, vad_prob);
+
+                    let thr_db = if params.living_auto_threshold {
+                        let dyn_thr = self.living_floor.threshold_db(6.0);
+                        adapted_threshold_db = dyn_thr;
+                        dyn_thr
                     } else {
-                        self.was_rnnoise_active = false;
-                        vad_prob = if input_db > params.expander_threshold_db {
-                            0.85
-                        } else {
-                            0.0
-                        };
-                        0.0
+                        adapted_threshold_db = params.expander_threshold_db;
+                        params.expander_threshold_db
                     };
 
-                    // Smooth musical downward expander to attenuate residual noise floor.
-                    let exp_gr_db = self.expander.process_block(
+                    gate_gr_db = self.expander.process_block_living(
                         samples,
-                        params.expander_threshold_db,
+                        thr_db,
                         params.expander_ratio,
                         params.expander_attack_ms,
                         params.expander_release_ms,
+                        params.hold_ms,
+                        vad_prob,
                     );
-                    noise_reduction_db = (rnn_nr_db + exp_gr_db).max(0.0);
                 }
             }
+
+            self.last_vad_prob = vad_prob;
+
+            // 6. Speech-Only Auto-Leveler (never boosts silence or noise floor).
+            auto_gain_db = self.leveler.process_frame(
+                samples,
+                params.auto_level_enabled,
+                vad_prob,
+                self.living_floor.noise_floor_db(),
+            );
+
+            noise_reduction_db = (spec_nr_db + rnn_nr_db + gate_gr_db).clamp(0.0, 60.0);
         } else {
             self.was_rnnoise_active = false;
+            self.was_spectral_active = false;
             self.was_atk_mode = false;
+            self.last_vad_prob = 0.0;
         }
 
-        // 5. Soft limiter / safety clip always active to guarantee <= 0 dBFS.
+        // 7. Soft limiter / safety clip always active to guarantee <= 0 dBFS.
         SoftLimiter::process_block(samples);
 
-        // 6. Output RMS measurement.
+        // Output RMS measurement.
         let mut out_sq_sum = 0.0_f64;
         for &s in samples.iter() {
             out_sq_sum += (s as f64) * (s as f64);
@@ -381,6 +617,12 @@ impl DspChain {
             output_db,
             noise_reduction_db,
             vad_prob,
+            noise_floor_db: spectral_info.noise_floor_db,
+            adapted_threshold_db,
+            auto_gain_db,
+            calibration_active: spectral_info.calibration_active,
+            calibration_progress: spectral_info.calibration_progress,
+            calibrated: spectral_info.calibrated,
         }
     }
 }
@@ -1081,5 +1323,522 @@ mod tests {
                 "[ATK Preset] atk_before_rnnoise={atk_before} | floor atten: {floor_atten_db:.2} dB | speech delta: {sp_delta_db:+.2} dB"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 2 — Brutal Real-World Acoustic Torture Benchmarks
+    // -----------------------------------------------------------------------
+
+    /// High-frequency energy probe (> 5 kHz via 1st-order high-pass proxy) to measure
+    /// residual white-noise hiss *while the speaker is actively talking*.
+    fn high_band_rms(samples: &[f32]) -> f32 {
+        let mut hpf = BiquadHpf::new(5_000.0, DSP_SAMPLE_RATE as f32);
+        let mut copy = samples.to_vec();
+        hpf.process_block(&mut copy);
+        let settle = copy.len().min(960);
+        rms(&copy[settle..])
+    }
+
+    #[test]
+    fn torture_heavy_headset_preamp_hiss_plus_speech() {
+        // Simulates a noisy 3.5 mm headset preamp: -24 dBFS loud broadband white noise
+        // with -18 dBFS speech (+6 dB raw SNR).
+        for &(name, preset, min_floor_db, min_hf_during_speech_db) in &[
+            ("Balanced", Preset::Balanced, 34.0_f32, 18.0_f32),
+            ("Strong", Preset::Strong, 40.0_f32, 22.0_f32),
+            ("ATK", Preset::Atk, 36.0_f32, 20.0_f32),
+        ] {
+            let mut chain = DspChain::new();
+            let params = preset.params();
+            let mut rng = XorShift32::new(0xDEAD_BEEF);
+
+            // White noise RMS = amp / sqrt(3). Target -24 dBFS (rms = 0.0631 -> amp = 0.109).
+            let noise_amp = db_to_linear(-24.0) * 3.0_f32.sqrt();
+            let total_frames = 340; // 3.4 s: [0..100) noise, [100..220) speech+noise, [220..340) noise
+            let speech = speech_proxy(120 * RNNOISE_FRAME_SIZE, 0.35);
+
+            let mut in_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+            let mut out_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+            let mut voice_only = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+
+            for f in 0..total_frames {
+                let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+                for (i, s) in frame.iter_mut().enumerate() {
+                    let n = rng.next_f32() * noise_amp;
+                    let v = if (100..220).contains(&f) {
+                        speech[(f - 100) * RNNOISE_FRAME_SIZE + i]
+                    } else {
+                        0.0
+                    };
+                    voice_only.push(v);
+                    *s = v + n;
+                }
+                in_all.extend_from_slice(&frame);
+                let m = chain.process_frame_480(&mut frame, &params);
+                assert!(m.output_db.is_finite() && m.noise_floor_db.is_finite());
+                out_all.extend_from_slice(&frame);
+            }
+
+            assert!(out_all.iter().all(|s| s.is_finite()));
+            assert!(max_abs(&out_all) <= 1.0);
+
+            // 1. Trailing silence noise suppression (after hold releases).
+            let floor_rng = (280 * RNNOISE_FRAME_SIZE)..(340 * RNNOISE_FRAME_SIZE);
+            let floor_in = rms(&in_all[floor_rng.clone()]);
+            let floor_out = rms(&out_all[floor_rng]);
+            let floor_atten_db = 20.0 * (floor_in / floor_out.max(1e-9)).log10();
+
+            // 2. High-frequency hiss (> 5 kHz) suppression *DURING active speech*!
+            let sp_rng = (125 * RNNOISE_FRAME_SIZE)..(215 * RNNOISE_FRAME_SIZE);
+            let hf_in = high_band_rms(&in_all[sp_rng.clone()]);
+            let hf_out = high_band_rms(&out_all[sp_rng.clone()]);
+            let hf_during_speech_db = 20.0 * (hf_in / hf_out.max(1e-9)).log10();
+
+            // 3. Speech preservation (compared against clean voice_only RMS).
+            let clean_sp_rms = rms(&voice_only[sp_rng.clone()]);
+            let out_sp_rms = rms(&out_all[sp_rng]);
+            let sp_delta_db = 20.0 * (out_sp_rms / clean_sp_rms.max(1e-9)).log10();
+
+            println!(
+                "[Torture:HeavyHiss:{name}] floor_atten={floor_atten_db:.2} dB | hf_hiss_during_speech={hf_during_speech_db:.2} dB | speech_vs_clean={sp_delta_db:+.2} dB | peak={:.4}",
+                max_abs(&out_all)
+            );
+
+            assert!(
+                floor_atten_db >= min_floor_db,
+                "{name}: expected >= {min_floor_db} dB floor suppression on -24 dBFS hiss, got {floor_atten_db:.2} dB"
+            );
+            assert!(
+                hf_during_speech_db >= min_hf_during_speech_db,
+                "{name}: expected >= {min_hf_during_speech_db} dB HF hiss suppression during speech, got {hf_during_speech_db:.2} dB"
+            );
+            assert!(
+                sp_delta_db > -5.0 && sp_delta_db < 9.0,
+                "{name}: speech level drifted out of healthy bounds: {sp_delta_db:+.2} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn torture_quiet_headset_negative_snr_no_word_chopping() {
+        // Quiet speaker (-34 dBFS voice) buried in LOUD preamp hiss (-30 dBFS, -4 dB raw SNR!).
+        for &(name, preset) in &[
+            ("Balanced", Preset::Balanced),
+            ("Strong", Preset::Strong),
+            ("ATK", Preset::Atk),
+        ] {
+            let mut chain = DspChain::new();
+            let params = preset.params();
+            let mut rng = XorShift32::new(0x50F7_A1CE);
+
+            let noise_amp = db_to_linear(-30.0) * 3.0_f32.sqrt();
+            // Speech RMS ~ -34 dBFS (~0.020 RMS -> amp ~ 0.055 for speech_proxy).
+            let speech = speech_proxy(120 * RNNOISE_FRAME_SIZE, 0.055);
+            let total_frames = 320; // [0..100) noise, [100..220) quiet speech + noise, [220..320) noise
+
+            let mut out_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+            let mut voice_only = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+            let mut in_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+
+            for f in 0..total_frames {
+                let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+                for (i, s) in frame.iter_mut().enumerate() {
+                    let n = rng.next_f32() * noise_amp;
+                    let v = if (100..220).contains(&f) {
+                        speech[(f - 100) * RNNOISE_FRAME_SIZE + i]
+                    } else {
+                        0.0
+                    };
+                    voice_only.push(v);
+                    *s = v + n;
+                }
+                in_all.extend_from_slice(&frame);
+                let _ = chain.process_frame_480(&mut frame, &params);
+                out_all.extend_from_slice(&frame);
+            }
+
+            // Account for 20 ms (2-frame: Spectral 10 ms + RNNoise 10 ms) pipeline delay.
+            let onset_in = rms(&voice_only[(100 * RNNOISE_FRAME_SIZE)..(108 * RNNOISE_FRAME_SIZE)]);
+            let onset_out = rms(&out_all[(102 * RNNOISE_FRAME_SIZE)..(110 * RNNOISE_FRAME_SIZE)]);
+            let onset_delta_db = 20.0 * (onset_out / onset_in.max(1e-9)).log10();
+
+            let body_in = rms(&voice_only[(130 * RNNOISE_FRAME_SIZE)..(215 * RNNOISE_FRAME_SIZE)]);
+            let body_out = rms(&out_all[(132 * RNNOISE_FRAME_SIZE)..(217 * RNNOISE_FRAME_SIZE)]);
+            let body_delta_db = 20.0 * (body_out / body_in.max(1e-9)).log10();
+
+            let tail_in = rms(&in_all[(270 * RNNOISE_FRAME_SIZE)..(320 * RNNOISE_FRAME_SIZE)]);
+            let tail_out = rms(&out_all[(270 * RNNOISE_FRAME_SIZE)..(320 * RNNOISE_FRAME_SIZE)]);
+            let tail_atten_db = 20.0 * (tail_in / tail_out.max(1e-9)).log10();
+
+            println!(
+                "[Torture:QuietVoice:{name}] onset_delta={onset_delta_db:+.2} dB | body_delta={body_delta_db:+.2} dB | tail_atten={tail_atten_db:.2} dB"
+            );
+
+            assert!(
+                onset_delta_db > -6.0,
+                "{name}: word onset was chopped on quiet mic! onset_delta={onset_delta_db:+.2} dB"
+            );
+            assert!(
+                body_delta_db > -4.0,
+                "{name}: quiet speech body was overly attenuated! body_delta={body_delta_db:+.2} dB"
+            );
+            assert!(
+                tail_atten_db > 28.0,
+                "{name}: expected > 28 dB silence suppression on -30 dBFS hiss, got {tail_atten_db:.2} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn torture_living_adaptation_to_sudden_fan_noise() {
+        // Noise jumps +16 dB mid-call (quiet room -48 dBFS -> loud AC/fan -32 dBFS),
+        // then drops back to -48 dBFS. Living Hybrid must adapt both ways automatically!
+        let mut chain = DspChain::new();
+        let params = Preset::Balanced.params();
+        let mut rng = XorShift32::new(0xFA11_2026);
+
+        let quiet_amp = db_to_linear(-48.0) * 3.0_f32.sqrt();
+        let loud_amp = db_to_linear(-32.0) * 3.0_f32.sqrt();
+
+        let total_frames = 550; // [0..80) quiet, [80..360) loud fan (2.8s), [360..550) quiet again
+        let mut in_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut out_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut floor_before = -96.0_f32;
+        let mut floor_during_fan = -96.0_f32;
+        let mut floor_after = -96.0_f32;
+
+        for f in 0..total_frames {
+            let amp = if (80..360).contains(&f) {
+                loud_amp
+            } else {
+                quiet_amp
+            };
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for s in frame.iter_mut() {
+                *s = rng.next_f32() * amp;
+            }
+            in_all.extend_from_slice(&frame);
+            let m = chain.process_frame_480(&mut frame, &params);
+            if f == 75 {
+                floor_before = m.noise_floor_db;
+            } else if f == 350 {
+                floor_during_fan = m.noise_floor_db;
+            } else if f == 545 {
+                floor_after = m.noise_floor_db;
+            }
+            out_all.extend_from_slice(&frame);
+        }
+
+        let fan_settled = (300 * RNNOISE_FRAME_SIZE)..(355 * RNNOISE_FRAME_SIZE);
+        let fan_atten_db =
+            20.0 * (rms(&in_all[fan_settled.clone()]) / rms(&out_all[fan_settled]).max(1e-9)).log10();
+
+        println!(
+            "[Torture:LivingAdapt] floor: before={floor_before:.1} dB -> fan={floor_during_fan:.1} dB -> after={floor_after:.1} dB | fan_atten={fan_atten_db:.2} dB"
+        );
+
+        assert!(
+            floor_during_fan > floor_before + 10.0,
+            "Expected spectral floor to track upward when fan turned on: before={floor_before:.1}, fan={floor_during_fan:.1}"
+        );
+        assert!(
+            floor_after < floor_during_fan - 10.0,
+            "Expected spectral floor to track back down when fan turned off: fan={floor_during_fan:.1}, after={floor_after:.1}"
+        );
+        assert!(
+            fan_atten_db > 30.0,
+            "Expected > 30 dB suppression once adapted to sudden fan noise, got {fan_atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn torture_2s_calibration_with_accidental_speech_outlier() {
+        let mut spec = SpectralDenoiser::new();
+        let mut rng = XorShift32::new(0xCA11_B4A7);
+        let noise_amp = db_to_linear(-28.0) * 3.0_f32.sqrt();
+        let cough = speech_proxy(25 * RNNOISE_FRAME_SIZE, 0.40);
+
+        spec.start_calibration();
+        for f in 0..CALIBRATION_FRAMES {
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for (i, s) in frame.iter_mut().enumerate() {
+                let n = rng.next_f32() * noise_amp;
+                let burst = if (70..95).contains(&f) {
+                    cough[(f - 70) as usize * RNNOISE_FRAME_SIZE + i]
+                } else {
+                    0.0
+                };
+                *s = n + burst;
+            }
+            let _ = spec.process_frame(&mut frame, 0.85, 0.0);
+        }
+
+        assert!(spec.is_calibrated());
+        let measured_floor = spec.noise_floor_db();
+
+        // Measure standalone spectral suppression on pure -28 dBFS white noise.
+        let mut in_buf = Vec::new();
+        let mut out_buf = Vec::new();
+        for _ in 0..60 {
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for s in frame.iter_mut() {
+                *s = rng.next_f32() * noise_amp;
+            }
+            in_buf.extend_from_slice(&frame);
+            let _ = spec.process_frame(&mut frame, 0.85, 0.0);
+            out_buf.extend_from_slice(&frame);
+        }
+        let atten_db = 20.0
+            * (rms(&in_buf[10 * RNNOISE_FRAME_SIZE..])
+                / rms(&out_buf[10 * RNNOISE_FRAME_SIZE..]).max(1e-9))
+            .log10();
+
+        println!(
+            "[Torture:Calibrate] measured_floor={measured_floor:.2} dBFS (true=-28.0) | standalone_spectral_atten={atten_db:.2} dB"
+        );
+
+        assert!(
+            (measured_floor - (-28.0)).abs() < 3.5,
+            "Outlier cough corrupted calibrated noise floor! measured={measured_floor:.2} dBFS"
+        );
+        assert!(
+            atten_db > 24.0,
+            "Expected > 24 dB standalone spectral suppression after calibration, got {atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn torture_speech_only_auto_leveler_never_boosts_hiss() {
+        let mut agc = SpeechAutoLeveler::new();
+        let mut rng = XorShift32::new(0xA6C0_5555);
+        let noise_amp = db_to_linear(-40.0) * 3.0_f32.sqrt();
+
+        // 1. 2 seconds of hiss/silence (vad_prob = 0.0): gain must NEVER rise above 0 dB!
+        for _ in 0..200 {
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for s in frame.iter_mut() {
+                *s = rng.next_f32() * noise_amp;
+            }
+            let g = agc.process_frame(&mut frame, true, 0.05, -40.0);
+            assert!(
+                g <= 0.05,
+                "Auto-leveler boosted silence/hiss! gain={g:+.2} dB"
+            );
+        }
+
+        // 2. 2 seconds of quiet speech (-34 dBFS, vad_prob = 0.92): should smoothly lift!
+        let quiet_speech = speech_proxy(200 * RNNOISE_FRAME_SIZE, 0.055);
+        let mut last_gain = 0.0_f32;
+        for f in 0..200 {
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            frame.copy_from_slice(
+                &quiet_speech[f * RNNOISE_FRAME_SIZE..(f + 1) * RNNOISE_FRAME_SIZE],
+            );
+            last_gain = agc.process_frame(&mut frame, true, 0.92, -55.0);
+            assert!(max_abs(&frame) <= 1.0);
+        }
+
+        println!("[Torture:AGC] Quiet speech lift: {last_gain:+.2} dB (silence boost: 0.00 dB)");
+        assert!(
+            last_gain > 5.0 && last_gain <= 14.0,
+            "Expected quiet speech to lift smoothly by +5..+14 dB, got {last_gain:+.2} dB"
+        );
+    }
+
+    #[test]
+    fn torture_hold_prevents_syllable_chopping() {
+        // Two spoken bursts separated by a 120 ms quiet pause (< 220 ms hold time).
+        // Verify gain stays open cleanly across the 120 ms pause without choking the 2nd syllable!
+        let mut atk = AtkExpander::new(DSP_SAMPLE_RATE as f32);
+        let params = AtkExpanderParams::stage1_default();
+
+        let burst = sine_wave(440.0, db_to_linear(-20.0), 4_800); // 100 ms
+        let soft_pause = sine_wave(440.0, db_to_linear(-50.0), 5_760); // 120 ms soft tail/pause
+        let mut sig = Vec::new();
+        sig.extend_from_slice(&burst);
+        sig.extend_from_slice(&soft_pause);
+        sig.extend_from_slice(&burst);
+
+        let pause_in_rms = rms(&sig[4_800..(4_800 + 5_760)]);
+        let _ = atk.process_block_living(&mut sig, &params, Some(-38.0), 220.0, -36.0, 0.0);
+        let pause_out_rms = rms(&sig[4_800..(4_800 + 5_760)]);
+        let pause_drop_db = 20.0 * (pause_in_rms / pause_out_rms.max(1e-9)).log10();
+
+        println!("[Torture:Hold] 120 ms inter-syllable pause drop: {pause_drop_db:.3} dB (hold=220 ms)");
+        assert!(
+            pause_drop_db < 0.5,
+            "Expected < 0.5 dB drop during 120 ms pause inside 220 ms hold window, got {pause_drop_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn torture_keyboard_click_does_not_hold_gate_open() {
+        // Sharp 1.5 ms keyboard click during quiet room noise must NOT latch the 220 ms hold!
+        let mut atk = AtkExpander::new(DSP_SAMPLE_RATE as f32);
+        let params = AtkExpanderParams::stage1_default();
+        let mut rng = XorShift32::new(0xC11C_1234);
+
+        // Settle gate on -55 dBFS noise for 500 ms.
+        let mut settle = vec![0.0_f32; 24_000];
+        let noise_amp = db_to_linear(-55.0) * 3.0_f32.sqrt();
+        for s in settle.iter_mut() {
+            *s = rng.next_f32() * noise_amp;
+        }
+        let _ = atk.process_block_living(&mut settle, &params, Some(-38.0), 220.0, -36.0, 0.0);
+
+        // Inject a sharp 1.5 ms (72-sample) click followed by 150 ms of -55 dBFS noise.
+        let mut test_sig = vec![0.0_f32; 7_200];
+        for (i, s) in test_sig.iter_mut().enumerate() {
+            *s = if i < 72 {
+                0.35 * ((i as f32 * 0.4).sin())
+            } else {
+                rng.next_f32() * noise_amp
+            };
+        }
+        let noise_in = rms(&test_sig[3_600..]);
+        let _ = atk.process_block_living(&mut test_sig, &params, Some(-38.0), 220.0, -36.0, 0.0);
+        let noise_out = rms(&test_sig[3_600..]);
+        let post_click_atten_db = 20.0 * (noise_in / noise_out.max(1e-9)).log10();
+
+        println!("[Torture:ClickGuard] Post-click noise attenuation (75-150 ms after 1.5 ms click): {post_click_atten_db:.2} dB");
+        assert!(
+            post_click_atten_db > 15.0,
+            "Keyboard click falsely latched the 220 ms hold open! post_click_atten={post_click_atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn torture_colored_pink_noise_plus_60hz_hum() {
+        // Non-white noise: heavy 60 Hz mains hum (-22 dBFS) + pink room noise (-28 dBFS) + speech.
+        let mut chain = DspChain::new();
+        let params = Preset::Strong.params();
+        let mut rng = XorShift32::new(0x60A2_B11B);
+        let fs = DSP_SAMPLE_RATE as f32;
+
+        let total_frames = 340;
+        let speech = speech_proxy(120 * RNNOISE_FRAME_SIZE, 0.30);
+        let mut b0 = 0.0_f32;
+        let mut b1 = 0.0_f32;
+        let mut b2 = 0.0_f32;
+
+        let mut in_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut out_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut voice_only = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+
+        for f in 0..total_frames {
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for (i, s) in frame.iter_mut().enumerate() {
+                let sample_idx = f * RNNOISE_FRAME_SIZE + i;
+                let t = sample_idx as f32 / fs;
+                let hum = db_to_linear(-22.0) * (2.0 * PI * 60.0 * t).sin();
+                // Paul Kellet pink noise approximation.
+                let white = rng.next_f32();
+                b0 = 0.99765 * b0 + white * 0.0990460;
+                b1 = 0.96300 * b1 + white * 0.2965164;
+                b2 = 0.57000 * b2 + white * 1.0526913;
+                let pink = (b0 + b1 + b2 + white * 0.1848) * 0.015;
+                let v = if (100..220).contains(&f) {
+                    speech[(f - 100) * RNNOISE_FRAME_SIZE + i]
+                } else {
+                    0.0
+                };
+                voice_only.push(v);
+                *s = v + hum + pink;
+            }
+            in_all.extend_from_slice(&frame);
+            let _ = chain.process_frame_480(&mut frame, &params);
+            out_all.extend_from_slice(&frame);
+        }
+
+        let floor_rng = (280 * RNNOISE_FRAME_SIZE)..(340 * RNNOISE_FRAME_SIZE);
+        let floor_atten_db =
+            20.0 * (rms(&in_all[floor_rng.clone()]) / rms(&out_all[floor_rng]).max(1e-9)).log10();
+
+        let sp_rng = (125 * RNNOISE_FRAME_SIZE)..(215 * RNNOISE_FRAME_SIZE);
+        let sp_delta_db =
+            20.0 * (rms(&out_all[sp_rng.clone()]) / rms(&voice_only[sp_rng]).max(1e-9)).log10();
+
+        println!(
+            "[Torture:Hum+Pink] floor_atten={floor_atten_db:.2} dB | speech_vs_clean={sp_delta_db:+.2} dB | peak={:.4}",
+            max_abs(&out_all)
+        );
+
+        assert!(
+            floor_atten_db > 38.0,
+            "Expected > 38 dB hum+pink suppression, got {floor_atten_db:.2} dB"
+        );
+        assert!(
+            sp_delta_db > -5.0 && sp_delta_db < 9.0,
+            "Speech drifted out of healthy bounds under hum+pink: {sp_delta_db:+.2} dB"
+        );
+    }
+
+    #[test]
+    fn torture_preset_monotonic_matrix() {
+        // Side-by-side matrix across all 4 presets on identical -26 dBFS hiss + speech.
+        let presets = [
+            ("Light", Preset::Light),
+            ("Balanced", Preset::Balanced),
+            ("ATK", Preset::Atk),
+            ("Strong", Preset::Strong),
+        ];
+        let noise_amp = db_to_linear(-26.0) * 3.0_f32.sqrt();
+        let speech = speech_proxy(120 * RNNOISE_FRAME_SIZE, 0.25);
+
+        let mut hf_scores = Vec::new();
+        for &(name, preset) in &presets {
+            let mut chain = DspChain::new();
+            let params = preset.params();
+            let mut rng = XorShift32::new(0x0A74_1000);
+
+            let total_frames = 340;
+            let mut in_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+            let mut out_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+            let mut voice_only = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+
+            for f in 0..total_frames {
+                let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+                for (i, s) in frame.iter_mut().enumerate() {
+                    let n = rng.next_f32() * noise_amp;
+                    let v = if (100..220).contains(&f) {
+                        speech[(f - 100) * RNNOISE_FRAME_SIZE + i]
+                    } else {
+                        0.0
+                    };
+                    voice_only.push(v);
+                    *s = v + n;
+                }
+                in_all.extend_from_slice(&frame);
+                let _ = chain.process_frame_480(&mut frame, &params);
+                out_all.extend_from_slice(&frame);
+            }
+
+            let floor_rng = (280 * RNNOISE_FRAME_SIZE)..(340 * RNNOISE_FRAME_SIZE);
+            let floor_atten =
+                20.0 * (rms(&in_all[floor_rng.clone()]) / rms(&out_all[floor_rng]).max(1e-9)).log10();
+
+            let sp_rng = (125 * RNNOISE_FRAME_SIZE)..(215 * RNNOISE_FRAME_SIZE);
+            let hf_atten = 20.0
+                * (high_band_rms(&in_all[sp_rng.clone()])
+                    / high_band_rms(&out_all[sp_rng.clone()]).max(1e-9))
+                .log10();
+            let sp_delta =
+                20.0 * (rms(&out_all[sp_rng.clone()]) / rms(&voice_only[sp_rng]).max(1e-9)).log10();
+
+            println!(
+                "[Matrix:{name:<8}] floor_atten={floor_atten:5.2} dB | hf_during_speech={hf_atten:5.2} dB | speech_delta={sp_delta:+5.2} dB"
+            );
+            hf_scores.push((name, floor_atten, hf_atten, sp_delta));
+        }
+
+        // Balanced, ATK, and Strong must all crush during-speech HF hiss by >= 24 dB
+        // and Strong must be at least as strong as Balanced on during-speech HF hiss.
+        let bal_hf = hf_scores[1].2;
+        let strong_hf = hf_scores[3].2;
+        assert!(bal_hf >= 24.0, "Balanced HF during speech too low: {bal_hf:.2} dB");
+        assert!(
+            strong_hf >= bal_hf - 0.5,
+            "Expected Strong HF suppression ({strong_hf:.2} dB) >= Balanced ({bal_hf:.2} dB)"
+        );
     }
 }
