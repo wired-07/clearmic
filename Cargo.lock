@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "audio-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cpal",
  "dsp-core",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "clearmic"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "audio-engine",
  "dsp-core",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "dsp-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "deep_filter",
  "ndarray",

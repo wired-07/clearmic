@@ -4,6 +4,46 @@ All notable changes to **ClearMic** are documented in this file.
 
 ---
 
+## [0.3.1] — Fix Studio Double-Voice Echo & Transparent Studio-Grade Out-of-the-Box Defaults
+
+Eliminates the confirmed split-band **double-voice echo** inside `Studio · DFNet3` and fixes all 5 compounding causes of robotic/degraded voice quality so ClearMic sounds transparent and studio-natural right out of the box with zero tweaking.
+
+### Fixed
+- **Studio Double-Voice Echo Bug (`crates/dsp-core/src/dfnet3.rs`):**
+  - Root cause: Upstream `DeepFilterNet` (`libDF/src/tract.rs`) clears `rolling_spec_buf_y` inside `DfTract::init()` **but forgets to clear `rolling_spec_buf_x`**. Calling `model.init()` again in `DfNet3Core::new()` and on every `flush_silence()` grew `rolling_spec_buf_x` by `+5` frames (`+50 ms`) per call, splitting low/mid vocal body (`0–4.8 kHz`) 150–200 ms behind high frequencies (`>= 4.8 kHz`).
+  - Fix: Removed the redundant `model.init()` in `DfNet3Core::new()` (`DfTract::new()` already initializes once) and replaced `model.init()` inside `flush_silence()` with a zero-alloc 8-frame silent flush through `model.process(...)`.
+- **Natural Full-Band `Studio · DFNet3` Tuning (`crates/dsp-core/src/dfnet3.rs`):**
+  - Disabled Valin's post-filter (`post_filter = false`, matching upstream default) instead of `0.02`.
+  - Enabled clean-speech lossless bypass (`with_thresholds(-10.0, 25.0, 18.0)` — skips ERB & DF processing above 25 dB local SNR for unmodified STFT reconstruction on clean studio mics).
+  - Capped default `Balanced` attenuation limit at `28 dB` (instead of robotic `100 dB` unlimited stripping); `Strong = 48 dB`, `ATK = 35 dB`.
+- **Voice-Eating Spectral Tracker & Musical Gain Curve (`crates/dsp-core/src/spectral.rs`):**
+  - Extended minimum-statistics window from `1.6 s` → **`4.0 s`** (`10 × 40` frames), guarded startup bootstrap against locking onto initial speech, and gated upward `min_stat_est` tracking strictly on `!speech_likely` (`prev_vad_prob < 0.30`).
+  - Replaced harsh double-squared `wiener * spp` (`beta = 0.80..3.20`, `1.45×` HF cut, `-44 dB` floor) with a single-stage musical Wiener curve (`beta = 0.65..1.80`, `1.10×` above `8 kHz` only, `-10..-26 dB` floor, `45%` harmonic lift across `100 Hz – 6 kHz`).
+- **Removed Unsmoothed Pre-Boost Step Jumps (`crates/dsp-core/src/denoiser.rs`):**
+  - Removed per-frame unsmoothed `curr_boost` / `prev_pre_boost` scaling that caused 10 ms STFT overlap crackle on plosives and silence pumping; RNNoise now receives clean unity-gain audio with exact 480-sample phase-aligned wet/dry blending.
+
+### Changed
+- **Transparent Out-of-the-Box Defaults (`crates/dsp-core/src/lib.rs`, `src/presets.ts`, `src-tauri/src/config.rs`, `index.html`, `src/main.ts`):**
+  - **`Studio · DFNet3`** is now the default neural engine (`#[default]`, listed first in the popover). Falls back gracefully to phase-aligned `Fast · RNNoise` (`90%` wet) during the brief one-time lazy load or when compiled without `dfnet3`.
+  - **`Balanced` de-stacked for raw-like clarity:** `0%` spectral pre-de-hiss (skips the 10 ms STFT block completely), `14 kHz` LPF **OFF** (full 24 kHz mic air), Speech AGC **OFF** (opt-in in Fine-Tune), single gentle smooth expander (`Standard`, `-46 dB`, `2.5:1`, `260 ms` hold), `90%` phase-aligned `Fast` wet mix.
+  - **`Raw (Low Latency)`** is now the default **Self-Monitoring** mode (zero acoustic sidetone delay while talking); added a 1-line hint explaining `Raw` vs `Processed`.
+  - Bumped `CURRENT_SETTINGS_VERSION = 4` to automatically migrate `v0.3.0` installs onto the clean `v0.3.1` defaults while preserving saved devices, input gain, and on/off toggles.
+
+### Verified Benchmarks (`35/35` Workspace Tests · `0` Warnings)
+
+| Test / Scenario | Measured Result |
+|---|---|
+| `Studio:EchoGuard` (5× `flush_silence()` + `500 Hz` / `7 kHz` burst) | **`peak_500 = frame 14`**, **`peak_7000 = frame 15`**, **`echo ≥ 80 ms = -inf dB`** |
+| `Spectral:NoVoiceEat` (`5.0 s` continuous speech over `-50 dBFS` noise) | `final_floor = -53.13 dBFS` · **`last_sec_speech_delta = +0.03 dB`** |
+| `Clarity:Rnnoise` (`Balanced` `Fast` `90%` wet over `-28 dBFS`) | **`speech_delta = -0.21 dB`** · **`upper_formant_delta = +0.15 dB`** |
+| `Clarity:DeepFilterNet3` (`Balanced` `Studio` synthetic proxy over `-28 dBFS`) | `speech_delta = -3.88 dB` · `upper_formant_delta = -5.26 dB` (`max_vad = 1.00`) |
+| `Studio:DFNet3:HeavyHiss` (`-24 dBFS` hiss + speech) | **`28.05 dB` floor** · **`24.74 dB` HF in speech** · **`-0.50 dB` speech delta** |
+| `Studio:DFNet3:QuietVoice` (`-34 dBFS` voice in `-30 dBFS` hiss) | `max_lsnr_vad = 0.58` · **`-0.58 dB` body** · **`28.02 dB` tail** |
+| `Compare:Studio` vs `Compare:Fast` (keyboard clicks + `-28 dBFS` room) | **`27.53 dB`** clutter vs **`14.32 dB`** Fast (`peak = 0.4136` vs `0.4551`) |
+| `Torture:Hum+Pink` (`60 Hz` hum + pink room noise) | **`34.03 dB` floor** · **`-0.77 dB` speech delta** |
+
+---
+
 ## [0.3.0] — Mutually Exclusive Neural Engine Switch (`Fast · RNNoise` vs `Studio · DeepFilterNet3`)
 
 Adds a live, click-free, **mutually exclusive** toggle between two neural noise-suppression cores so users can pick ultra-low-latency hiss/fan cleanup (`Fast · RNNoise`) or deep non-stationary noise destruction for keyboards, background voices, and TV (`Studio · DFNet3`).

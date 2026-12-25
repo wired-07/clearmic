@@ -101,18 +101,18 @@
             <button
               type="button"
               class="seg-btn active"
-              data-engine="rnnoise"
-              title="~20 ms latency · <2% CPU · great for steady hiss & fans"
+              data-engine="deep_filter_net3"
+              title="Default · Full-band 48 kHz studio clarity · defeats keyboards, TV & background voices"
             >
-              Fast · RNNoise
+              Studio · DFNet3
             </button>
             <button
               type="button"
               class="seg-btn"
-              data-engine="deep_filter_net3"
-              title="~40 ms latency · best for keyboards, TV & background voices"
+              data-engine="rnnoise"
+              title="~20 ms latency · <2% CPU · lightweight mode for steady hiss & fans"
             >
-              Studio · DFNet3
+              Fast · RNNoise
             </button>
           </div>
           <span class="engine-badge hidden" id="engine-loading-badge">Loading Studio AI…</span>
@@ -162,12 +162,15 @@
         </div>
 
         <div class="segmented" id="monitor-mode-group" role="group" aria-label="Monitor mode">
-          <button type="button" class="seg-btn active" data-mode="processed">
+          <button type="button" class="seg-btn" data-mode="processed">
             Processed
           </button>
-          <button type="button" class="seg-btn" data-mode="raw">
+          <button type="button" class="seg-btn active" data-mode="raw">
             Raw (Low Latency)
           </button>
+        </div>
+        <div class="field-hint">
+          Raw = instant sidetone while talking · Processed = preview Discord feed (~50 ms in Studio)
         </div>
       </section>
 

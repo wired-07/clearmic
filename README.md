@@ -2,16 +2,16 @@
 
 A lightweight, macOS-first menu-bar microphone cleaner and low-latency self-monitor built with **Tauri v2**, **Rust** (`cpal` + `ringbuf` + `rubato` + `nnnoiseless`), a clean-room MIT **CoreAudio HAL `AudioServerPlugIn`** virtual mic (**`ClearMic`**), and minimal vanilla TypeScript/HTML/CSS.
 
-- **v0.3.0 Living Hybrid DSP chain (48 kHz, zero-alloc RT loop):**
-  - `Input Gain → 80 Hz HPF + 14 kHz LPF → 481-bin Adaptive STFT Spectral MMSE → Exclusive Neural Core (Fast · RNNoise OR Studio · DeepFilterNet3) → Living Dual ATK Expander + ClickGuard → Speech-Only Auto-Leveler → Soft Limiter (≤ 0 dBFS)`
+- **v0.3.1 Transparent Studio-First DSP chain (48 kHz, zero-alloc RT loop):**
+  - Default `Balanced`: `80 Hz HPF → Studio · DFNet3 (full-band 48 kHz, post-filter OFF, lossless bypass > 25 dB SNR, 28 dB cap) → Gentle Smooth Expander (2.5:1, 260 ms hold) → Soft Limiter (≤ 0 dBFS)` — zero spectral hollowing, zero LPF air loss, zero forced AGC.
 - **Mutually exclusive neural engines (toggle live mid-call, click-free):**
-  - **`Fast · RNNoise` *(default)*:** ~20 ms latency, `<2%` CPU, strongest during-speech HF hiss reduction paired with 72–95% spectral MMSE.
-  - **`Studio · DFNet3` *(DeepFilterNet3, pure-Rust `tract`)*:** ~40 ms lookahead, lazily initialized off the RT thread via a lock-free SPSC ring buffer. Crushes non-stationary noise (mechanical keyboards, background voices, TV) — measured **`146.30 dB`** vs **`7.44 dB`** clutter attenuation on our benchmark suite — while gently dialing spectral pre-de-hiss to `20%` on standard presets.
+  - **`Studio · DFNet3` *(default — DeepFilterNet3, pure-Rust `tract`)*:** Full-band 48 kHz complex-phase processing, lazily initialized off the RT thread via a lock-free SPSC ring buffer and zero-alloc 8-frame silent flush (zero split-band double-voice echo). Crushes keyboards & room clutter (`27.53 dB` vs `14.32 dB` Fast on the `28 dB` natural cap).
+  - **`Fast · RNNoise`:** ~20 ms latency, `<2%` CPU, phase-aligned `90%` wet / `10%` matched dry air (`-0.21 dB` speech, `+0.15 dB` upper formants).
 - **Natural presets (zero comb-filtering / zero VAD wet-dry pumping):**
-  - **Light:** 100% natural voice — bypasses both neural engines (`80 Hz HPF` + smooth downward expander).
-  - **Balanced *(default)*:** Full Living Hybrid chain (`72%` spectral in `Fast` / `20%` in `Studio`) + Living Dual ATK + speech-only AGC.
-  - **Strong:** Aggressive noise suppression (`95%` spectral in `Fast` / `20%` in `Studio`) for loud fans / heavy white noise.
-  - **ATK:** Native 1:1 BSD-3-Clause port of Audio ToolKit's `ATKExpander` (two stackable stages: Fast Gate `-32 dB / slope 100` → Smooth Gate `-30 dB / slope 21`) paired with either neural engine. Chain order and all quadratic `SetShape(2.0)` sliders are customizable in **Fine-Tune**.
+  - **Light:** Pure raw-like voice — bypasses both neural engines (`80 Hz HPF` + gentle `2.0:1` silence gate).
+  - **Balanced *(default)*:** Transparent studio clarity (`0%` spectral, LPF/AGC off, `28 dB` DFNet3 / `90%` Fast).
+  - **Strong:** Heavy fans & loud room noise (`48 dB` DFNet3; `30%` musical spectral + `14 kHz` LPF in `Fast`).
+  - **ATK:** Broadcast dual AudioTK `AtkExpander` gate paired with either neural engine (`35 dB` DFNet3; `20%` spectral + `92%` Fast). Chain order and all quadratic `SetShape(2.0)` sliders are customizable in **Fine-Tune**.
 - **macOS-native experience:**
   - **Menu-bar-only popover (`LSUIElement` / `ActivationPolicy::Accessory`):** No Dock icon; left-click the menu-bar icon to toggle the anchored popover; click outside or press `Esc` to dismiss.
   - **Apple Liquid Glass:** Uses `NSGlassEffectView` on macOS 26+ via `window-vibrancy`, falling back cleanly to `NSVisualEffectMaterial::Popover` vibrancy on macOS 11–15, with layered frosted CSS cards.
@@ -46,10 +46,10 @@ No Mac or paid Apple Developer account required. See [`.github/workflows/build-m
 1. **Manual test build (artifact only):**
    - **Actions → Build macOS (.pkg) → Run workflow**
    - Leave `include_intel` unchecked for Apple Silicon (`arm64`), or check it to also build Intel (`x86_64`).
-   - Download `ClearMic-0.3.0-arm64.pkg` (plus `Uninstall ClearMic.command` and `.app.zip` fallback) from **Artifacts**.
+   - Download `ClearMic-0.3.1-arm64.pkg` (plus `Uninstall ClearMic.command` and `.app.zip` fallback) from **Artifacts**.
 2. **Release build (creates a GitHub Release with `.pkg` + uninstaller):**
    ```bash
-   git tag v0.3.0
-   git push origin v0.3.0
+   git tag v0.3.1
+   git push origin v0.3.1
    ```
-   Send `ClearMic-0.3.0-arm64.pkg` and [`docs/FRIEND_MAC_SETUP.md`](docs/FRIEND_MAC_SETUP.md) to your friend.
+   Send `ClearMic-0.3.1-arm64.pkg` and [`docs/FRIEND_MAC_SETUP.md`](docs/FRIEND_MAC_SETUP.md) to your friend.

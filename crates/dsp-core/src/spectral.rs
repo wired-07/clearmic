@@ -23,9 +23,10 @@ pub const SPECTRAL_FFT_SIZE: usize = RNNOISE_FRAME_SIZE * 2; // 960 samples (20 
 pub const SPECTRAL_HOP_SIZE: usize = RNNOISE_FRAME_SIZE; // 480 samples (10 ms)
 pub const SPECTRAL_NUM_BINS: usize = SPECTRAL_FFT_SIZE / 2 + 1; // 481 bins (50 Hz/bin)
 
-/// 8 sub-windows × 20 frames (200 ms) = 1.6 s sliding minimum-statistics horizon.
-const MIN_SUBBUF_COUNT: usize = 8;
-const MIN_SUBBUF_FRAMES: u32 = 20;
+/// 10 sub-windows × 40 frames (400 ms) = 4.0 s sliding minimum-statistics horizon
+/// so continuous multi-second speech sentences never saturate the noise tracker.
+const MIN_SUBBUF_COUNT: usize = 10;
+const MIN_SUBBUF_FRAMES: u32 = 40;
 
 /// 2.0 seconds (200 × 10 ms frames) for 1-click noise-floor calibration.
 pub const CALIBRATION_FRAMES: u32 = 200;
@@ -309,29 +310,21 @@ impl SpectralDenoiser {
                 self.prev_clean_psd[k] = self.mag2_work[k];
             }
         } else {
-            // Over-subtraction beta and musical floor scale smoothly with strength.
-            // Speech-band protection: slightly gentler in primary formants (150-3400 Hz),
-            // stronger in upper hiss band (> 4500 Hz) where preamp hiss dominates.
-            let base_beta = 0.80 + 2.40 * strength; // 0.80 .. 3.20
-            let min_gain_db = -14.0 - 30.0 * strength; // -14 dB .. -44 dB
-            let min_gain = db_to_linear(min_gain_db).clamp(0.004, 1.0);
+            // Musical single-stage Wiener curve: preserves consonants & air instead of
+            // double-squared `wiener * spp` hollowing.
+            let base_beta = 0.65 + 1.15 * strength; // 0.65 .. 1.80
+            let min_gain_db = -10.0 - 16.0 * strength; // -10 dB .. -26 dB
+            let min_gain = db_to_linear(min_gain_db).clamp(0.05, 1.0);
             let alpha_dd = 0.96_f32;
-            let strong_speech_vad = prev_vad_prob > 0.65;
+            let strong_speech_vad = prev_vad_prob > 0.55;
 
             for k in 0..SPECTRAL_NUM_BINS {
                 let y2 = self.mag2_work[k];
                 let n2 = self.noise_psd[k].max(MIN_PSD);
 
-                // Frequency-aware over-subtraction: bin k = k * 50 Hz.
-                // Above 4 kHz (k >= 80), ramp suppression to wipe harsh preamp hiss
-                // even while the user is actively speaking.
-                let hf_boost = if k >= 120 {
-                    1.45
-                } else if k >= 80 {
-                    1.20
-                } else {
-                    1.0
-                };
+                // Gentle frequency-aware over-subtraction: bin k = k * 50 Hz.
+                // Only nudge slightly (1.10x) above 8 kHz (k >= 160) so sibilants stay crisp.
+                let hf_boost = if k >= 160 { 1.10 } else { 1.0 };
                 let beta = base_beta * hf_boost;
 
                 let gamma = (y2 / n2).clamp(0.0, 2000.0);
@@ -339,17 +332,15 @@ impl SpectralDenoiser {
                 let xi = (alpha_dd * xi_prev + (1.0 - alpha_dd) * (gamma - 1.0).max(0.0))
                     .max(1e-5);
 
-                // Wiener / MMSE-inspired gain with speech-presence probability weighting.
-                let wiener = xi / (xi + beta);
-                let spp = (xi / (xi + 0.5 * beta)).clamp(0.0, 1.0);
-                let mut raw_gain = (wiener * (0.22 + 0.78 * spp)).clamp(min_gain, 1.0);
+                // Single-stage Wiener gain (no double-squared spp weighting).
+                let mut raw_gain = (xi / (xi + beta)).clamp(min_gain, 1.0);
 
                 // Perceptual vocal-harmonic preservation: when speech is active and a
-                // fundamental/formant bin (100 Hz – 3.5 kHz) has clear SNR, lift gain
-                // slightly toward unity so voice stays lush and natural.
-                if strong_speech_vad && (2..=70).contains(&k) && xi > 2.5 {
-                    let lift = ((xi - 2.5) / 6.0).clamp(0.0, 1.0);
-                    raw_gain = raw_gain + (1.0 - raw_gain) * 0.35 * lift;
+                // fundamental/formant/fricative bin (100 Hz – 6 kHz) has clear SNR, lift
+                // gain 45% toward unity so voice stays lush and natural.
+                if strong_speech_vad && (2..=120).contains(&k) && xi > 2.0 {
+                    let lift = ((xi - 2.0) / 6.0).clamp(0.0, 1.0);
+                    raw_gain = raw_gain + (1.0 - raw_gain) * 0.45 * lift;
                 }
 
                 self.gain_work[k] = raw_gain;
@@ -494,24 +485,28 @@ impl SpectralDenoiser {
             }
         }
 
-        // 1. Rapid initial bootstrap (first 15 frames = 150 ms) using running quiet average.
+        // 1. Rapid initial bootstrap (first 15 frames = 150 ms) using running quiet average,
+        //    ignoring startup speech frames so voice never locks into `noise_psd`.
         if self.frames_seen <= 15 && !self.cal_calibrated {
+            let speech_at_start = prev_vad_prob > 0.35;
             let alpha = 1.0 / (self.frames_seen as f32);
             for k in 0..SPECTRAL_NUM_BINS {
                 let p = self.mag2_work[k].max(MIN_PSD);
                 let sp = self.smooth_psd[k];
                 if self.frames_seen == 1 {
                     self.noise_psd[k] = p;
-                } else if p < self.noise_psd[k] * 8.0 {
+                } else if !speech_at_start && p < self.noise_psd[k] * 8.0 {
                     self.noise_psd[k] = (1.0 - alpha) * self.noise_psd[k] + alpha * p;
                 }
-                self.min_subbufs[self.min_subbuf_idx][k] =
-                    self.min_subbufs[self.min_subbuf_idx][k].min(sp);
+                if !speech_at_start {
+                    self.min_subbufs[self.min_subbuf_idx][k] =
+                        self.min_subbufs[self.min_subbuf_idx][k].min(sp);
+                }
             }
             return;
         }
 
-        // 2. Update rotating minimum-statistics sub-buffer (8 × 200 ms = 1.6 s horizon)
+        // 2. Update rotating minimum-statistics sub-buffer (10 × 400 ms = 4.0 s horizon)
         //    using the temporally smoothed periodogram `smooth_psd[k]`.
         let sub_idx = self.min_subbuf_idx;
         for k in 0..SPECTRAL_NUM_BINS {
@@ -528,7 +523,7 @@ impl SpectralDenoiser {
         }
 
         // 3. Per-bin Speech-Presence Probability (SPP) gated noise update + min-stats floor.
-        let speech_likely = prev_vad_prob > 0.35;
+        let speech_likely = prev_vad_prob > 0.30;
 
         for k in 0..SPECTRAL_NUM_BINS {
             let p = self.mag2_work[k].max(MIN_PSD);
@@ -542,7 +537,7 @@ impl SpectralDenoiser {
                     min_sp = sub[k];
                 }
             }
-            // Martin bias compensation (~1.72 for alpha=0.80 over 1.6 s window).
+            // Martin bias compensation (~1.72 for alpha=0.80 over smoothed periodogram).
             let min_stat_est = if min_sp < f32::MAX * 0.5 {
                 (min_sp * 1.72).max(MIN_PSD)
             } else {
@@ -566,9 +561,9 @@ impl SpectralDenoiser {
             }
 
             // Living adaptation to sudden new steady noise (e.g., AC / fan turns on mid-call):
-            // Once the 1.6 s sliding minimum of smoothed PSD exceeds our old noise floor,
-            // track cleanly upward so ClearMic adapts automatically without touching any slider!
-            if min_stat_est > n * 1.10 {
+            // Strictly gated on `!speech_likely` so continuous multi-second speech can NEVER
+            // pull `noise_psd` into the user's own voice spectrum!
+            if !speech_likely && min_stat_est > n * 1.10 {
                 let pull = if self.cal_calibrated { 0.05 } else { 0.14 };
                 n = (1.0 - pull) * n + pull * min_stat_est;
             }

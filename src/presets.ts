@@ -52,15 +52,26 @@ export function defaultSpectralForEngine(
   preset: Exclude<Preset, "custom">,
   engine: NeuralEngine,
 ): number {
-  if (preset === "light") return 0.0;
-  if (engine === "deep_filter_net3") return 0.2;
+  if (engine === "deep_filter_net3" || preset === "light" || preset === "balanced") {
+    return 0.0;
+  }
   switch (preset) {
-    case "balanced":
-      return 0.72;
     case "strong":
-      return 0.95;
+      return 0.3;
     case "atk":
-      return 0.82;
+      return 0.2;
+  }
+}
+
+/** Optimal DeepFilterNet3 attenuation limit (dB) per preset. */
+export function defaultAttenLimForPreset(preset: Exclude<Preset, "custom">): number {
+  switch (preset) {
+    case "strong":
+      return 48;
+    case "atk":
+      return 35;
+    default:
+      return 28;
   }
 }
 
@@ -71,20 +82,20 @@ export const PRESET_PARAMS: Record<
   light: {
     rnnoise_enabled: false,
     rnnoise_strength: 0.0,
-    neural_engine: "rnnoise",
-    dfnet3_atten_lim_db: 100,
+    neural_engine: "deep_filter_net3",
+    dfnet3_atten_lim_db: 28,
     spectral_strength: 0.0,
-    de_hiss_lpf_enabled: true,
+    de_hiss_lpf_enabled: false,
     auto_level_enabled: false,
     living_auto_threshold: true,
-    hold_ms: 240,
+    hold_ms: 260,
     vad_threshold: 0.35,
     vad_grace_ms: 180,
-    expander_threshold_db: -46,
-    expander_ratio: 2.5,
+    expander_threshold_db: -50,
+    expander_ratio: 2.0,
     expander_attack_ms: 4,
     expander_release_ms: 180,
-    expander_mode: "atk_dual",
+    expander_mode: "standard",
     atk_before_rnnoise: false,
     atk_stage1: {
       enabled: true,
@@ -101,21 +112,21 @@ export const PRESET_PARAMS: Record<
   },
   balanced: {
     rnnoise_enabled: true,
-    rnnoise_strength: 1.0,
-    neural_engine: "rnnoise",
-    dfnet3_atten_lim_db: 100,
-    spectral_strength: 0.72,
-    de_hiss_lpf_enabled: true,
-    auto_level_enabled: true,
+    rnnoise_strength: 0.9,
+    neural_engine: "deep_filter_net3",
+    dfnet3_atten_lim_db: 28,
+    spectral_strength: 0.0,
+    de_hiss_lpf_enabled: false,
+    auto_level_enabled: false,
     living_auto_threshold: true,
-    hold_ms: 220,
+    hold_ms: 260,
     vad_threshold: 0.35,
     vad_grace_ms: 180,
-    expander_threshold_db: -42,
-    expander_ratio: 4.0,
+    expander_threshold_db: -46,
+    expander_ratio: 2.5,
     expander_attack_ms: 4,
-    expander_release_ms: 140,
-    expander_mode: "atk_dual",
+    expander_release_ms: 160,
+    expander_mode: "standard",
     atk_before_rnnoise: false,
     atk_stage1: {
       enabled: true,
@@ -136,21 +147,21 @@ export const PRESET_PARAMS: Record<
   },
   strong: {
     rnnoise_enabled: true,
-    rnnoise_strength: 1.0,
-    neural_engine: "rnnoise",
-    dfnet3_atten_lim_db: 100,
-    spectral_strength: 0.95,
-    de_hiss_lpf_enabled: true,
-    auto_level_enabled: true,
+    rnnoise_strength: 0.96,
+    neural_engine: "deep_filter_net3",
+    dfnet3_atten_lim_db: 48,
+    spectral_strength: 0.0,
+    de_hiss_lpf_enabled: false,
+    auto_level_enabled: false,
     living_auto_threshold: true,
-    hold_ms: 200,
+    hold_ms: 220,
     vad_threshold: 0.35,
     vad_grace_ms: 180,
-    expander_threshold_db: -40,
-    expander_ratio: 4.5,
+    expander_threshold_db: -42,
+    expander_ratio: 3.2,
     expander_attack_ms: 3,
-    expander_release_ms: 130,
-    expander_mode: "atk_dual",
+    expander_release_ms: 135,
+    expander_mode: "standard",
     atk_before_rnnoise: false,
     atk_stage1: {
       enabled: true,
@@ -171,14 +182,14 @@ export const PRESET_PARAMS: Record<
   },
   atk: {
     rnnoise_enabled: true,
-    rnnoise_strength: 1.0,
-    neural_engine: "rnnoise",
-    dfnet3_atten_lim_db: 100,
-    spectral_strength: 0.82,
-    de_hiss_lpf_enabled: true,
-    auto_level_enabled: true,
+    rnnoise_strength: 0.92,
+    neural_engine: "deep_filter_net3",
+    dfnet3_atten_lim_db: 35,
+    spectral_strength: 0.0,
+    de_hiss_lpf_enabled: false,
+    auto_level_enabled: false,
     living_auto_threshold: true,
-    hold_ms: 190,
+    hold_ms: 210,
     vad_threshold: 0.35,
     vad_grace_ms: 180,
     expander_threshold_db: -42,
@@ -192,21 +203,22 @@ export const PRESET_PARAMS: Record<
 };
 
 export const PRESET_CAPTIONS: Record<Preset, string> = {
-  light: "Pure natural voice · adaptive de-hiss gate (zero AI)",
-  balanced: "Living hybrid · spectral de-hiss + AI + auto-level",
-  strong: "Heavy preamp hiss & fans · speech-safe suppression",
-  atk: "Living dual ATK + spectral & AI · crisp & adaptive",
+  light: "Pure raw-like voice · gentle silence gate (zero AI)",
+  balanced: "Transparent studio clarity · zero hollowing or hiss",
+  strong: "Heavy fans & loud room noise · firm speech-safe cleanup",
+  atk: "Broadcast dual ATK gate + full-band AI cleanup",
   custom: "Custom Fine-Tune settings",
 };
 
 export function applyPreset(current: DspParams, preset: Exclude<Preset, "custom">): DspParams {
   const base = PRESET_PARAMS[preset];
-  const neural_engine = current.neural_engine ?? "rnnoise";
+  const neural_engine = current.neural_engine ?? "deep_filter_net3";
   return {
     ...base,
     neural_engine,
-    dfnet3_atten_lim_db: current.dfnet3_atten_lim_db ?? 100,
+    dfnet3_atten_lim_db: defaultAttenLimForPreset(preset),
     spectral_strength: defaultSpectralForEngine(preset, neural_engine),
+    de_hiss_lpf_enabled: preset === "strong" && neural_engine === "rnnoise",
     atk_stage1: { ...base.atk_stage1 },
     atk_stage2: { ...base.atk_stage2 },
     clean_voice_enabled: current.clean_voice_enabled,

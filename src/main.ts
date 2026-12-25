@@ -308,20 +308,20 @@ function renderSettings() {
   els.ftInputGain.value = String(p.input_gain_db);
   els.ftInputGainVal.textContent = `${p.input_gain_db >= 0 ? "+" : ""}${p.input_gain_db.toFixed(1)} dB`;
 
-  const specPct = Math.round((p.spectral_strength ?? 0.72) * 100);
+  const specPct = Math.round((p.spectral_strength ?? 0.0) * 100);
   els.ftSpectral.value = String(specPct);
   els.ftSpectralVal.textContent = `${specPct}%`;
 
-  els.ftAgcToggle.checked = p.auto_level_enabled ?? true;
-  els.ftLpfToggle.checked = p.de_hiss_lpf_enabled ?? true;
+  els.ftAgcToggle.checked = p.auto_level_enabled ?? false;
+  els.ftLpfToggle.checked = p.de_hiss_lpf_enabled ?? false;
   els.ftLivingToggle.checked = p.living_auto_threshold ?? true;
 
-  const holdMs = Math.round(p.hold_ms ?? 220);
+  const holdMs = Math.round(p.hold_ms ?? 260);
   els.ftHold.value = String(holdMs);
   els.ftHoldVal.textContent = `${holdMs} ms`;
 
   els.ftRnnoiseToggle.checked = p.rnnoise_enabled;
-  const engine: NeuralEngine = p.neural_engine ?? "rnnoise";
+  const engine: NeuralEngine = p.neural_engine ?? "deep_filter_net3";
   const isStudio = engine === "deep_filter_net3";
   els.engineRow.classList.toggle("disabled", !settings.clean_voice_enabled || !p.rnnoise_enabled);
   for (const btn of els.engineButtons) {
@@ -336,7 +336,7 @@ function renderSettings() {
 
   els.ftDfnetAttenGroup.classList.toggle("hidden", !isStudio);
   els.ftDfnetAttenGroup.classList.toggle("disabled", !p.rnnoise_enabled);
-  const attenLim = Math.round(p.dfnet3_atten_lim_db ?? 100);
+  const attenLim = Math.round(p.dfnet3_atten_lim_db ?? 28);
   els.ftDfnetAtten.value = String(attenLim);
   els.ftDfnetAttenVal.textContent = attenLim >= 98 ? "Unlimited" : `${attenLim} dB`;
 
@@ -760,13 +760,15 @@ function wireEvents() {
       const nextEngine = btn.dataset.engine as NeuralEngine;
       if (settings.dsp_params.neural_engine === nextEngine) return;
       settings.dsp_params.neural_engine = nextEngine;
-      // On standard presets, automatically pair Studio (DFNet3) with gentle 20%
-      // spectral pre-de-hiss and restore full spectral pre-de-hiss for Fast (RNNoise).
+      // On standard presets, pair Studio (DFNet3) with clean full-band 0% spectral
+      // and LPF off; enable gentle spectral pre-de-hiss / LPF only in Strong/ATK Fast.
       if (settings.preset !== "custom" && settings.preset !== "light") {
         settings.dsp_params.spectral_strength = defaultSpectralForEngine(
           settings.preset,
           nextEngine,
         );
+        settings.dsp_params.de_hiss_lpf_enabled =
+          settings.preset === "strong" && nextEngine === "rnnoise";
       }
       renderSettings();
       scheduleDspSave();

@@ -51,29 +51,41 @@ mod inner {
         /// Loads the embedded DeepFilterNet3 ONNX model and initializes `tract` plans.
         fn new() -> Result<Self, String> {
             let df_params = DfParams::default();
+            // Keep post_filter OFF (upstream default) and cap default attenuation at 28 dB
+            // for natural, broadcast-grade studio voice instead of robotic stripping.
+            // Clean-speech bypass (`max_db_erb_thresh = 25 dB`, `max_db_df_thresh = 18 dB`)
+            // skips unnecessary processing on high-SNR studio mics for lossless reconstruction.
+            // Do NOT call `model.init()` again here: `DfTract::new()` already calls it once,
+            // and upstream `DfTract::init()` forgets to clear `rolling_spec_buf_x`.
             let runtime_params = RuntimeParams::default_with_ch(1)
-                .with_post_filter(0.02)
-                .with_atten_lim(100.0);
-            let mut model = DfTract::new(df_params, &runtime_params)
+                .with_atten_lim(28.0)
+                .with_thresholds(-10.0, 25.0, 18.0);
+            let model = DfTract::new(df_params, &runtime_params)
                 .map_err(|e| format!("Failed to initialize DeepFilterNet3: {e:#}"))?;
-            model
-                .init()
-                .map_err(|e| format!("Failed to reset DeepFilterNet3 state: {e:#}"))?;
 
             Ok(Self {
                 model,
                 in_buf: [0.0; RNNOISE_FRAME_SIZE],
                 out_buf: [0.0; RNNOISE_FRAME_SIZE],
-                last_atten_lim_db: 100.0,
+                last_atten_lim_db: 28.0,
                 smoothed_vad: 0.0,
             })
         }
 
-        /// Resets internal GRU states and rolling STFT buffers so switching engines
-        /// never leaks stale audio.
+        /// Flushes internal GRU states and rolling STFT buffers by feeding 8 silent
+        /// frames (zero allocations) without calling `model.init()`, which upstream
+        /// forgets to clear `rolling_spec_buf_x` in (causing split-band double voice).
         fn flush_silence(&mut self) {
-            let _ = self.model.init();
             self.in_buf.fill(0.0);
+            for _ in 0..8 {
+                self.out_buf.fill(0.0);
+                if let (Ok(noisy), Ok(enh)) = (
+                    ArrayView2::from_shape((1, RNNOISE_FRAME_SIZE), &self.in_buf),
+                    ArrayViewMut2::from_shape((1, RNNOISE_FRAME_SIZE), &mut self.out_buf),
+                ) {
+                    let _ = self.model.process(noisy, enh);
+                }
+            }
             self.out_buf.fill(0.0);
             self.smoothed_vad = 0.0;
         }

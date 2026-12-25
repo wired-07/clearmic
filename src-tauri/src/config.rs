@@ -6,8 +6,8 @@ use dsp_core::{DspParams, Preset};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-/// Current settings schema version (v3 = Fast RNNoise / Studio DFNet3 engine switch).
-pub const CURRENT_SETTINGS_VERSION: u32 = 3;
+/// Current settings schema version (v4 = transparent Studio DFNet3 defaults & Raw monitor default).
+pub const CURRENT_SETTINGS_VERSION: u32 = 4;
 
 /// Persisted user configuration stored at `<app_config_dir>/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,7 +38,7 @@ impl Default for AppSettings {
             dsp_params: Preset::Balanced.params(),
             monitor_enabled: false,
             monitor_volume: 1.0,
-            monitor_mode: MonitorMode::Processed,
+            monitor_mode: MonitorMode::Raw,
             buffer_size: 256,
         }
     }
@@ -63,8 +63,9 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
     };
     let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
     let mut migrated = false;
-    if settings.settings_version < 2 {
-        // Migrate v0.1.x settings cleanly onto the new Living Hybrid preset curves
+    if settings.settings_version < CURRENT_SETTINGS_VERSION {
+        // Migrate pre-v0.3.1 settings cleanly onto transparent, studio-grade defaults
+        // (Studio · DFNet3, 0% spectral stacking, LPF/AGC off, Raw low-latency monitor)
         // while preserving the user's devices, input gain, and on/off toggles.
         let keep_clean = settings.clean_voice_enabled;
         let keep_gain = settings.dsp_params.input_gain_db;
@@ -76,11 +77,9 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
         let mut upgraded = target_preset.params();
         upgraded.clean_voice_enabled = keep_clean;
         upgraded.input_gain_db = keep_gain;
+        settings.preset = target_preset;
         settings.dsp_params = upgraded;
-        settings.settings_version = CURRENT_SETTINGS_VERSION;
-        migrated = true;
-    } else if settings.settings_version < CURRENT_SETTINGS_VERSION {
-        // v2 -> v3 preserves all Living Hybrid settings and defaults to Fast (RNNoise).
+        settings.monitor_mode = MonitorMode::Raw;
         settings.settings_version = CURRENT_SETTINGS_VERSION;
         migrated = true;
     }
