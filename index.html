@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ClearMic</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <main class="app">
+      <!-- Native macOS Draggable Titlebar -->
+      <header class="topbar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <span class="status-dot" id="brand-dot"></span>
+          <h1 data-tauri-drag-region>ClearMic</h1>
+          <span class="status-text" id="status-text" data-tauri-drag-region>Starting…</span>
+        </div>
+        <div class="topbar-actions">
+          <button
+            class="icon-btn"
+            id="refresh-devices-btn"
+            type="button"
+            title="Refresh audio devices"
+            aria-label="Refresh audio devices"
+          >
+            ↻
+          </button>
+          <button
+            class="icon-btn icon-btn-quit"
+            id="quit-app-btn"
+            type="button"
+            title="Quit ClearMic"
+            aria-label="Quit ClearMic"
+          >
+            ⏻
+          </button>
+        </div>
+      </header>
+
+      <!-- Error / Stall Banner -->
+      <section class="banner banner-error hidden" id="error-banner" role="alert">
+        <div class="banner-body">
+          <div class="banner-text" id="error-text"></div>
+          <div class="banner-hint hidden" id="macos-mic-hint">
+            Enable ClearMic in <strong>System Settings → Privacy &amp; Security → Microphone</strong>.
+          </div>
+        </div>
+        <button class="btn btn-sm btn-danger" id="reconnect-btn" type="button">
+          Reconnect
+        </button>
+      </section>
+
+      <!-- Dismissible Heads-Up Warning Banner -->
+      <section class="banner banner-warning hidden" id="warning-banner" role="status">
+        <span class="banner-text" id="warning-text"></span>
+        <button
+          class="icon-btn icon-btn-ghost"
+          id="dismiss-warning-btn"
+          type="button"
+          title="Dismiss"
+          aria-label="Dismiss"
+        >
+          ×
+        </button>
+      </section>
+
+      <!-- 1. Microphone + Single Clean Live Level Meter -->
+      <section class="card">
+        <div class="card-row">
+          <label class="card-label" for="mic-select">Microphone</label>
+          <span class="nr-pill hidden" id="nr-pill" title="Noise reduction active"></span>
+        </div>
+        <select id="mic-select" class="select"></select>
+        <div class="level-track" aria-label="Live microphone level">
+          <div class="level-fill" id="meter-level-fill"></div>
+        </div>
+      </section>
+
+      <!-- 2. Voice Cleanup -->
+      <section class="card">
+        <div class="card-row">
+          <div class="card-heading">
+            <span class="card-title">Voice Cleanup</span>
+            <span class="card-sub" id="clean-subtitle">Phase-aligned AI cleanup · natural clarity</span>
+          </div>
+          <label class="switch" aria-label="Toggle Voice Cleanup">
+            <input type="checkbox" id="clean-toggle" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="segmented" id="preset-group" role="group" aria-label="Voice cleanup preset">
+          <button type="button" class="seg-btn" data-preset="light">Light</button>
+          <button type="button" class="seg-btn active" data-preset="balanced">Balanced</button>
+          <button type="button" class="seg-btn" data-preset="strong">Strong</button>
+          <button type="button" class="seg-btn" data-preset="atk">ATK</button>
+        </div>
+      </section>
+
+      <!-- 3. Self-Monitoring -->
+      <section class="card">
+        <div class="card-row">
+          <div class="card-heading">
+            <span class="card-title">Self-Monitoring</span>
+            <span class="card-sub">Hear yourself in headphones</span>
+          </div>
+          <label class="switch" aria-label="Toggle Self-Monitoring">
+            <input type="checkbox" id="monitor-toggle" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <select id="monitor-select" class="select" aria-label="Headphones"></select>
+
+        <div class="field-group">
+          <div class="slider-header">
+            <label class="field-label" for="monitor-vol">Volume</label>
+            <span class="slider-value" id="monitor-vol-val">100%</span>
+          </div>
+          <input
+            type="range"
+            id="monitor-vol"
+            class="range"
+            min="0"
+            max="150"
+            step="1"
+            value="100"
+          />
+        </div>
+
+        <div class="segmented" id="monitor-mode-group" role="group" aria-label="Monitor mode">
+          <button type="button" class="seg-btn active" data-mode="processed">
+            Processed
+          </button>
+          <button type="button" class="seg-btn" data-mode="raw">
+            Raw (Low Latency)
+          </button>
+        </div>
+      </section>
+
+      <!-- 4. macOS Virtual Mic (ClearMic / BlackHole 2ch fallback) Compact Footer -->
+      <section class="mac-footer hidden" id="mac-footer">
+        <!-- Ready: compact clickable green status pill + tip popover -->
+        <div class="bh-pill-wrap hidden" id="mac-blackhole-ready">
+          <button type="button" class="bh-pill" id="bh-pill-btn" aria-expanded="false">
+            <span class="bh-dot"></span>
+            <span id="virtual-mic-pill-label">ClearMic virtual mic ready · Pick in Discord</span>
+            <span class="bh-info">ⓘ</span>
+          </button>
+          <div class="bh-popover hidden" id="bh-popover">
+            In <strong>Discord → Settings → Voice &amp; Video</strong>, choose
+            <strong id="virtual-mic-tip-name">ClearMic</strong> as your Input Device and turn
+            <strong>OFF</strong> Krisp / Noise Suppression, Echo Cancellation, and Auto Gain Control.
+          </div>
+        </div>
+
+        <!-- Missing: clean setup card -->
+        <div class="card bh-missing hidden" id="mac-blackhole-missing">
+          <div class="bh-missing-text">
+            <strong>ClearMic virtual mic not detected</strong>
+            <span>Re-run ClearMic-Installer.pkg (or install BlackHole 2ch as a fallback) so Discord can receive your cleaned voice.</span>
+          </div>
+          <div class="bh-missing-actions">
+            <button type="button" class="btn btn-primary" id="recheck-blackhole-btn">
+              Re-check
+            </button>
+            <button type="button" class="btn" id="download-blackhole-btn">
+              BlackHole fallback
+            </button>
+          </div>
+          <button type="button" class="link-btn" id="copy-brew-btn">
+            Or copy: brew install --cask blackhole-2ch
+          </button>
+        </div>
+      </section>
+
+      <!-- 5. Collapsible Fine-Tune Drawer (collapsed by default) -->
+      <section class="card card-drawer">
+        <button
+          type="button"
+          class="drawer-toggle"
+          id="drawer-toggle"
+          aria-expanded="false"
+          aria-controls="drawer-panel"
+        >
+          <span>Fine-Tune</span>
+          <span class="chevron" id="drawer-chevron">▾</span>
+        </button>
+
+        <div class="drawer-panel hidden" id="drawer-panel">
+          <div class="field-group">
+            <div class="slider-header">
+              <label class="field-label" for="ft-input-gain">Input Gain</label>
+              <span class="slider-value" id="ft-input-gain-val">0.0 dB</span>
+            </div>
+            <input type="range" id="ft-input-gain" class="range" min="-12" max="18" step="0.5" value="0" />
+          </div>
+
+          <div class="drawer-row">
+            <div class="card-heading">
+              <span class="field-label">AI Denoiser (RNNoise)</span>
+              <span class="field-hint-inline">Off in Light for 100% natural voice</span>
+            </div>
+            <label class="switch switch-sm" aria-label="Toggle AI Denoiser">
+              <input type="checkbox" id="ft-rnnoise-toggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="field-group" id="ft-rnnoise-mix-group">
+            <div class="slider-header">
+              <label class="field-label" for="ft-rnnoise">RNNoise Mix (Phase-Aligned)</label>
+              <span class="slider-value" id="ft-rnnoise-val">90%</span>
+            </div>
+            <input type="range" id="ft-rnnoise" class="range" min="0" max="100" step="1" value="90" />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label">Expander Engine</label>
+            <div class="segmented" id="expander-mode-group" role="group" aria-label="Expander engine">
+              <button type="button" class="seg-btn active" data-exp-mode="standard">Smooth</button>
+              <button type="button" class="seg-btn" data-exp-mode="atk_dual">ATK Dual</button>
+            </div>
+          </div>
+
+          <div class="field-grid" id="ft-smooth-expander-group">
+            <div class="field-group">
+              <div class="slider-header">
+                <label class="field-label" for="ft-exp-thr">Expander Thr</label>
+                <span class="slider-value" id="ft-exp-thr-val">-42 dB</span>
+              </div>
+              <input type="range" id="ft-exp-thr" class="range" min="-65" max="-20" step="1" value="-42" />
+            </div>
+
+            <div class="field-group">
+              <div class="slider-header">
+                <label class="field-label" for="ft-exp-ratio">Expander Ratio</label>
+                <span class="slider-value" id="ft-exp-ratio-val">4.0:1</span>
+              </div>
+              <input type="range" id="ft-exp-ratio" class="range" min="1" max="8" step="0.1" value="4.0" />
+            </div>
+          </div>
+
+          <!-- Dual AudioTK ATKExpander Controls -->
+          <div class="atk-section hidden" id="ft-atk-section">
+            <div class="atk-toolbar">
+              <div class="segmented atk-order-seg" id="atk-order-group" role="group" aria-label="ATK chain order">
+                <button type="button" class="seg-btn active" data-order="before">ATK → RNNoise</button>
+                <button type="button" class="seg-btn" data-order="after">RNNoise → ATK</button>
+              </div>
+              <button type="button" class="btn btn-sm" id="reset-atk-btn">Reset ATK</button>
+            </div>
+
+            <div class="atk-card" id="atk1-card">
+              <div class="atk-card-head">
+                <span class="atk-card-title">ATK Expander 1 <span class="atk-card-tag">Fast</span></span>
+                <label class="switch switch-sm" aria-label="Enable ATK Expander 1">
+                  <input type="checkbox" id="atk1-enabled" checked />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="atk-sliders" id="atk1-sliders">
+                <div class="field-grid">
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk1-attack">Attack</label>
+                      <span class="slider-value" id="atk1-attack-val">1.0 ms</span>
+                    </div>
+                    <input type="range" id="atk1-attack" class="range" min="0" max="1000" step="1" value="0" />
+                  </div>
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk1-release">Release</label>
+                      <span class="slider-value" id="atk1-release-val">100.0 ms</span>
+                    </div>
+                    <input type="range" id="atk1-release" class="range" min="0" max="1000" step="1" value="1000" />
+                  </div>
+                </div>
+                <div class="field-grid">
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk1-thr">Threshold</label>
+                      <span class="slider-value" id="atk1-thr-val">-32.0 dB</span>
+                    </div>
+                    <input type="range" id="atk1-thr" class="range" min="-60" max="0" step="0.5" value="-32" />
+                  </div>
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk1-slope">Slope</label>
+                      <span class="slider-value" id="atk1-slope-val">100.0</span>
+                    </div>
+                    <input type="range" id="atk1-slope" class="range" min="0" max="1000" step="1" value="1000" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <div class="slider-header">
+                    <label class="field-label" for="atk1-softness">Softness</label>
+                    <span class="slider-value" id="atk1-softness-val">Soft</span>
+                  </div>
+                  <input type="range" id="atk1-softness" class="range" min="0" max="100" step="1" value="100" />
+                </div>
+              </div>
+            </div>
+
+            <div class="atk-card" id="atk2-card">
+              <div class="atk-card-head">
+                <span class="atk-card-title">ATK Expander 2 <span class="atk-card-tag">Smooth</span></span>
+                <label class="switch switch-sm" aria-label="Enable ATK Expander 2">
+                  <input type="checkbox" id="atk2-enabled" checked />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="atk-sliders" id="atk2-sliders">
+                <div class="field-grid">
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk2-attack">Attack</label>
+                      <span class="slider-value" id="atk2-attack-val">100.0 ms</span>
+                    </div>
+                    <input type="range" id="atk2-attack" class="range" min="0" max="1000" step="1" value="1000" />
+                  </div>
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk2-release">Release</label>
+                      <span class="slider-value" id="atk2-release-val">46.8 ms</span>
+                    </div>
+                    <input type="range" id="atk2-release" class="range" min="0" max="1000" step="1" value="680" />
+                  </div>
+                </div>
+                <div class="field-grid">
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk2-thr">Threshold</label>
+                      <span class="slider-value" id="atk2-thr-val">-30.0 dB</span>
+                    </div>
+                    <input type="range" id="atk2-thr" class="range" min="-60" max="0" step="0.5" value="-30" />
+                  </div>
+                  <div class="field-group">
+                    <div class="slider-header">
+                      <label class="field-label" for="atk2-slope">Slope</label>
+                      <span class="slider-value" id="atk2-slope-val">21.0</span>
+                    </div>
+                    <input type="range" id="atk2-slope" class="range" min="0" max="1000" step="1" value="449" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <div class="slider-header">
+                    <label class="field-label" for="atk2-softness">Softness</label>
+                    <span class="slider-value" id="atk2-softness-val">82%</span>
+                  </div>
+                  <input type="range" id="atk2-softness" class="range" min="0" max="100" step="1" value="82" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label">Buffer Size</label>
+            <div class="segmented" id="buffer-group" role="group" aria-label="Buffer size">
+              <button type="button" class="seg-btn" data-buffer="128">128</button>
+              <button type="button" class="seg-btn active" data-buffer="256">256</button>
+              <button type="button" class="seg-btn" data-buffer="512">512</button>
+            </div>
+            <p class="field-hint hidden" id="buffer-fallback-hint">
+              Using system default buffer for this audio device.
+            </p>
+          </div>
+
+          <!-- Windows Local Dev/Test Output Only -->
+          <div class="field-group hidden" id="windows-dev-output">
+            <label class="field-label" for="discord-select">Dev Output (Windows Test)</label>
+            <select id="discord-select" class="select"></select>
+          </div>
+
+          <div class="drawer-row">
+            <div class="card-heading">
+              <span class="field-label">Launch at Login</span>
+              <span class="field-hint-inline">Start ClearMic in the menu bar automatically</span>
+            </div>
+            <label class="switch switch-sm" aria-label="Toggle Launch at Login">
+              <input type="checkbox" id="autostart-toggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <!-- Subtle Audio Health Line -->
+          <div class="health-line" id="audio-health-line">48 kHz · Underruns: 0 · Overruns: 0</div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

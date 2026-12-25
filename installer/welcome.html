@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #1d1d1f;
+      margin: 0;
+      padding: 8px 4px;
+    }
+    h1 { font-size: 19px; font-weight: 600; margin: 0 0 10px; }
+    ul { padding-left: 18px; margin: 10px 0; }
+    li { margin-bottom: 6px; }
+    .note { font-size: 12px; color: #6e6e73; margin-top: 12px; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #f5f5f7; }
+      .note { color: #a1a1a6; }
+    }
+  </style>
+</head>
+<body>
+  <h1>Welcome to ClearMic</h1>
+  <p>This installer takes about 20 seconds and requires <strong>no reboot</strong>. It sets up:</p>
+  <ul>
+    <li><strong>ClearMic.app</strong> in <code>/Applications</code> — a lightweight menu-bar voice cleaner (no Dock icon).</li>
+    <li><strong>ClearMic</strong> virtual microphone (48 kHz stereo) in <code>/Library/Audio/Plug-Ins/HAL/ClearMic.driver</code> so Discord, Zoom, and FaceTime can receive your cleaned voice.</li>
+  </ul>
+  <p class="note">ClearMic never changes your default system speakers or music output.</p>
+</body>
+</html>

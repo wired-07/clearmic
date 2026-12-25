@@ -1,0 +1,24 @@
+[package]
+name = "clearmic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "clearmic_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-opener = "2"
+audio-engine = { workspace = true }
+dsp-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+window-vibrancy = "0.8"

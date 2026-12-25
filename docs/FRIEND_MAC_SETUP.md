@@ -1,0 +1,54 @@
+# ClearMic — Quick Mac Setup (3 Steps)
+
+Takes about 30 seconds, **no BlackHole download and no reboot required**. ClearMic lives quietly in your **top menu bar** (no Dock icon) and automatically creates its own **`ClearMic`** virtual microphone.
+
+---
+
+### 1. Download & Open `ClearMic-0.1.0-arm64.pkg`
+1. Download **`ClearMic-0.1.0-arm64.pkg`** from the latest Release (or GitHub Actions artifact) and double-click it.
+2. Because ClearMic is free and ad-hoc signed (no paid Apple Developer certificate), macOS blocks it once.
+   - Click **Done**.
+   - Open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to ClearMic.
+   - Confirm with your Mac password or Touch ID.
+
+---
+
+### 2. Finish the Installer
+Click **Continue → Install**. The installer automatically:
+- Places **ClearMic** in `/Applications/ClearMic.app`
+- Installs the **`ClearMic`** virtual microphone (48 kHz stereo) into `/Library/Audio/Plug-Ins/HAL/ClearMic.driver`
+- Reloads CoreAudio (no reboot needed) and starts ClearMic in your **top menu bar**
+
+*(It never hijacks your speakers or music output.)*
+
+---
+
+### 3. Allow Mic Access & Pick `ClearMic` in Discord
+1. Click the **ClearMic icon** in your top menu bar to open the Liquid Glass popover *(click anywhere outside or press `Esc` to hide it)*.
+2. Click **Allow** when macOS asks for **Microphone** permission. *(If missed, enable it under **System Settings → Privacy & Security → Microphone**.)*
+3. Confirm your **real microphone** is selected (never `ClearMic`).
+4. Leave **Voice Cleanup** ON with **Balanced** (or try **ATK** for dual-stage gating).
+5. Open **Discord → Settings → Voice & Video**:
+   - Set **Input Device** to **`ClearMic`**.
+   - Turn **OFF** Discord's built-in **Krisp / Noise Suppression**, **Echo Cancellation**, and **Automatic Gain Control**.
+
+*(Tip: You can toggle **Launch at Login** inside **Fine-Tune** so ClearMic starts automatically in the menu bar.)*
+
+---
+
+### If macOS Asks to Approve ClearMic Again
+On newer macOS versions, if opening `/Applications/ClearMic.app` prompts a second warning, either click **Open Anyway** once more in **System Settings → Privacy & Security**, or run this once in Terminal:
+```bash
+xattr -cr /Applications/ClearMic.app
+```
+
+---
+
+### Uninstalling ClearMic
+Double-click **`Uninstall ClearMic.command`** (included alongside the `.pkg`), enter your Mac password once, and it removes both the app and the `ClearMic` virtual mic driver cleanly.
+
+Or manually in Terminal:
+```bash
+sudo rm -rf /Applications/ClearMic.app /Library/Audio/Plug-Ins/HAL/ClearMic.driver
+sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod
+```

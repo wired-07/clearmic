@@ -1,0 +1,9 @@
+[package]
+name = "dsp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nnnoiseless = { workspace = true }
+serde = { workspace = true }

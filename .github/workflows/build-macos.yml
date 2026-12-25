@@ -1,0 +1,164 @@
+name: Build macOS (.pkg)
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_intel:
+        description: "Also cross-compile Intel (x86_64-apple-darwin) macOS build"
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure installer scripts are executable
+        run: |
+          chmod +x \
+            installer/build-pkg.sh \
+            installer/scripts/preinstall \
+            installer/scripts/postinstall \
+            "installer/Uninstall ClearMic.command"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable (Apple Silicon)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Add Intel cross-compile target (optional)
+        if: ${{ inputs.include_intel == true }}
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run workspace unit tests & frontend build gate
+        run: |
+          cargo test --workspace --locked
+          npm run build
+
+      - name: Build & sign ClearMic.driver (Apple Silicon arm64)
+        run: |
+          make -C drivers/ClearMic clean all ARCHS="arm64"
+          codesign --verify --deep --strict drivers/ClearMic/build/ClearMic.driver
+
+      - name: Build Apple Silicon ClearMic.app (workflow_dispatch)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --target aarch64-apple-darwin --bundles app
+
+      - name: Build & release Apple Silicon ClearMic.app (tag v*)
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: ClearMic ${{ github.ref_name }}
+          releaseBody: "macOS Apple Silicon installer for ClearMic (includes the ClearMic virtual mic + Liquid Glass menu-bar popover). See docs/FRIEND_MAC_SETUP.md for the 3-step Open Anyway setup."
+          releaseDraft: false
+          prerelease: false
+          args: --target aarch64-apple-darwin --bundles app
+
+      - name: Package Apple Silicon ClearMic .pkg, uninstaller & .app.zip fallback
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          mkdir -p artifacts/apple-silicon
+          BUNDLE_DIR="target/aarch64-apple-darwin/release/bundle"
+          if [ ! -d "$BUNDLE_DIR" ]; then
+            BUNDLE_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle"
+          fi
+          ./installer/build-pkg.sh \
+            "$BUNDLE_DIR/macos/ClearMic.app" \
+            "drivers/ClearMic/build/ClearMic.driver" \
+            "$VERSION" \
+            "arm64" \
+            "artifacts/apple-silicon/ClearMic-${VERSION}-arm64.pkg"
+          cp "installer/Uninstall ClearMic.command" artifacts/apple-silicon/
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$BUNDLE_DIR/macos/ClearMic.app" \
+            "artifacts/apple-silicon/ClearMic-aarch64-macos.app.zip"
+          ls -lh artifacts/apple-silicon/
+
+      - name: Upload Apple Silicon artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClearMic-macos-apple-silicon
+          path: artifacts/apple-silicon/*
+          if-no-files-found: error
+
+      - name: Attach Apple Silicon .pkg & uninstaller to GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            artifacts/apple-silicon/*.pkg \
+            "artifacts/apple-silicon/Uninstall ClearMic.command" \
+            --clobber
+
+      - name: Build & sign ClearMic.driver (Intel x86_64, optional)
+        if: ${{ inputs.include_intel == true }}
+        run: |
+          make -C drivers/ClearMic clean all ARCHS="x86_64"
+          codesign --verify --deep --strict drivers/ClearMic/build/ClearMic.driver
+
+      - name: Cross-compile Intel ClearMic.app (optional)
+        if: ${{ inputs.include_intel == true }}
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --target x86_64-apple-darwin --bundles app
+
+      - name: Package Intel ClearMic .pkg, uninstaller & .app.zip fallback (optional)
+        if: ${{ inputs.include_intel == true }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          mkdir -p artifacts/intel
+          BUNDLE_DIR="target/x86_64-apple-darwin/release/bundle"
+          if [ ! -d "$BUNDLE_DIR" ]; then
+            BUNDLE_DIR="src-tauri/target/x86_64-apple-darwin/release/bundle"
+          fi
+          ./installer/build-pkg.sh \
+            "$BUNDLE_DIR/macos/ClearMic.app" \
+            "drivers/ClearMic/build/ClearMic.driver" \
+            "$VERSION" \
+            "x86_64" \
+            "artifacts/intel/ClearMic-${VERSION}-x86_64.pkg"
+          cp "installer/Uninstall ClearMic.command" artifacts/intel/
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$BUNDLE_DIR/macos/ClearMic.app" \
+            "artifacts/intel/ClearMic-x86_64-macos.app.zip"
+          ls -lh artifacts/intel/
+
+      - name: Upload Intel artifacts (optional)
+        if: ${{ inputs.include_intel == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClearMic-macos-intel
+          path: artifacts/intel/*
+          if-no-files-found: error

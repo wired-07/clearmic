@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>ClearMic @VERSION@</title>
+    <organization>com.clearmic</organization>
+    <options customize="never" require-scripts="false" hostArchitectures="@HOST_ARCHS@"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <welcome file="welcome.html"/>
+    <conclusion file="conclusion.html"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.clearmic.app"/>
+            <line choice="com.clearmic.driver"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.clearmic.app" visible="false">
+        <pkg-ref id="com.clearmic.app.pkg"/>
+    </choice>
+    <choice id="com.clearmic.driver" visible="false">
+        <pkg-ref id="com.clearmic.driver.pkg"/>
+    </choice>
+    <pkg-ref id="com.clearmic.app.pkg" version="@VERSION@" onConclusion="none">clearmic-app.pkg</pkg-ref>
+    <pkg-ref id="com.clearmic.driver.pkg" version="@VERSION@" onConclusion="none">clearmic-driver.pkg</pkg-ref>
+</installer-gui-script>

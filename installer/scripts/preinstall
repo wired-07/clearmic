@@ -1,0 +1,4 @@
+#!/bin/sh
+# Gracefully close ClearMic before upgrading the app or virtual mic driver.
+pkill -x ClearMic >/dev/null 2>&1 || true
+exit 0

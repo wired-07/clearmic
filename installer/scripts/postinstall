@@ -1,0 +1,32 @@
+#!/bin/sh
+set -u
+
+DRIVER_PATH="/Library/Audio/Plug-Ins/HAL/ClearMic.driver"
+APP_PATH="/Applications/ClearMic.app"
+
+# Ensure CoreAudio HAL driver ownership and permissions.
+if [ -d "$DRIVER_PATH" ]; then
+    chown -R root:wheel "$DRIVER_PATH" || true
+    chmod -R 755 "$DRIVER_PATH" || true
+    xattr -dr com.apple.quarantine "$DRIVER_PATH" >/dev/null 2>&1 || true
+fi
+
+if [ -d "$APP_PATH" ]; then
+    xattr -dr com.apple.quarantine "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+# Reload CoreAudio so the ClearMic virtual microphone appears without rebooting.
+launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 \
+    || killall coreaudiod >/dev/null 2>&1 \
+    || true
+
+# Give coreaudiod a moment to register ClearMic.driver, then launch the menu-bar app
+# for the active console user (never as root).
+sleep 1
+
+CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ -d "$APP_PATH" ]; then
+    sudo -u "$CONSOLE_USER" open -a "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+exit 0

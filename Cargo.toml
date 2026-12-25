@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dsp-core",
+    "crates/audio-engine",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+dsp-core = { path = "crates/dsp-core" }
+audio-engine = { path = "crates/audio-engine" }
+nnnoiseless = "0.5"
+cpal = "0.17"
+ringbuf = "0.4"
+rubato = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
