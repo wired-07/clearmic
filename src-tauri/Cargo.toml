@@ -15,8 +15,8 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-opener = "2"
-audio-engine = { workspace = true }
-dsp-core = { workspace = true }
+audio-engine = { workspace = true, features = ["dfnet3"] }
+dsp-core = { workspace = true, features = ["dfnet3"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

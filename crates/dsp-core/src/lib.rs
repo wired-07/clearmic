@@ -15,6 +15,7 @@
 pub mod atk_expander;
 pub mod biquad;
 pub mod denoiser;
+pub mod dfnet3;
 pub mod expander;
 pub mod leveler;
 pub mod limiter;
@@ -23,6 +24,7 @@ pub mod spectral;
 pub use atk_expander::{AtkExpander, AtkExpanderParams, LivingFloorTracker};
 pub use biquad::{BiquadHpf, BiquadLpf};
 pub use denoiser::{Denoiser, DenoiserFrameInfo, RNNOISE_DELAY_SAMPLES, RNNOISE_FRAME_SIZE};
+pub use dfnet3::{DfNet3Denoiser, DfNet3FrameInfo};
 pub use expander::DownwardExpander;
 pub use leveler::SpeechAutoLeveler;
 pub use limiter::SoftLimiter;
@@ -65,6 +67,42 @@ fn default_living_auto_threshold() -> bool {
 
 fn default_hold_ms() -> f32 {
     220.0
+}
+
+fn default_dfnet3_atten_lim_db() -> f32 {
+    100.0
+}
+
+/// Mutually exclusive neural denoising engine.
+///
+/// Only **one** neural core ever runs per 480-sample frame:
+/// - `Rnnoise`: Fast (~20 ms latency, `<2%` CPU), great for steady preamp hiss & fans.
+/// - `DeepFilterNet3`: Studio (~40 ms algorithmic lookahead), defeats non-stationary
+///   noise like mechanical keyboards, TV, and background voices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuralEngine {
+    #[default]
+    Rnnoise,
+    DeepFilterNet3,
+}
+
+impl NeuralEngine {
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        match self {
+            NeuralEngine::Rnnoise => 0,
+            NeuralEngine::DeepFilterNet3 => 1,
+        }
+    }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => NeuralEngine::DeepFilterNet3,
+            _ => NeuralEngine::Rnnoise,
+        }
+    }
 }
 
 /// Selects between the single smooth musical expander and dual AudioTK expanders.
@@ -121,6 +159,8 @@ impl Preset {
                 rnnoise_enabled: false,
                 input_gain_db: 0.0,
                 rnnoise_strength: 0.0,
+                neural_engine: NeuralEngine::Rnnoise,
+                dfnet3_atten_lim_db: 100.0,
                 spectral_strength: 0.0,
                 de_hiss_lpf_enabled: true,
                 auto_level_enabled: false,
@@ -152,6 +192,8 @@ impl Preset {
                 rnnoise_enabled: true,
                 input_gain_db: 0.0,
                 rnnoise_strength: 1.00,
+                neural_engine: NeuralEngine::Rnnoise,
+                dfnet3_atten_lim_db: 100.0,
                 spectral_strength: 0.72,
                 de_hiss_lpf_enabled: true,
                 auto_level_enabled: true,
@@ -187,6 +229,8 @@ impl Preset {
                 rnnoise_enabled: true,
                 input_gain_db: 0.0,
                 rnnoise_strength: 1.00,
+                neural_engine: NeuralEngine::Rnnoise,
+                dfnet3_atten_lim_db: 100.0,
                 spectral_strength: 0.95,
                 de_hiss_lpf_enabled: true,
                 auto_level_enabled: true,
@@ -222,6 +266,8 @@ impl Preset {
                 rnnoise_enabled: true,
                 input_gain_db: 0.0,
                 rnnoise_strength: 1.00,
+                neural_engine: NeuralEngine::Rnnoise,
+                dfnet3_atten_lim_db: 100.0,
                 spectral_strength: 0.82,
                 de_hiss_lpf_enabled: true,
                 auto_level_enabled: true,
@@ -250,6 +296,10 @@ pub struct DspParams {
     pub rnnoise_enabled: bool,
     pub input_gain_db: f32,
     pub rnnoise_strength: f32,
+    #[serde(default)]
+    pub neural_engine: NeuralEngine,
+    #[serde(default = "default_dfnet3_atten_lim_db")]
+    pub dfnet3_atten_lim_db: f32,
     #[serde(default = "default_spectral_strength")]
     pub spectral_strength: f32,
     #[serde(default = "default_de_hiss_lpf_enabled")]
@@ -295,6 +345,7 @@ pub struct MeterFrame {
     pub calibration_active: bool,
     pub calibration_progress: f32,
     pub calibrated: bool,
+    pub active_neural_engine: NeuralEngine,
 }
 
 /// Complete real-time Living Hybrid voice-cleaning DSP chain operating at 48 kHz.
@@ -303,13 +354,14 @@ pub struct DspChain {
     lpf: BiquadLpf,
     spectral: SpectralDenoiser,
     denoiser: Denoiser,
+    dfnet3: Option<Box<DfNet3Denoiser>>,
     living_floor: LivingFloorTracker,
     expander: DownwardExpander,
     atk_stage1: AtkExpander,
     atk_stage2: AtkExpander,
     leveler: SpeechAutoLeveler,
     last_vad_prob: f32,
-    was_rnnoise_active: bool,
+    was_neural_engine: Option<NeuralEngine>,
     was_spectral_active: bool,
     was_atk_mode: bool,
 }
@@ -323,31 +375,55 @@ impl DspChain {
             lpf: BiquadLpf::new(LPF_DEHISS_HZ, fs),
             spectral: SpectralDenoiser::new(),
             denoiser: Denoiser::new(),
+            dfnet3: None,
             living_floor: LivingFloorTracker::new(),
             expander: DownwardExpander::new(fs),
             atk_stage1: AtkExpander::new(fs),
             atk_stage2: AtkExpander::new(fs),
             leveler: SpeechAutoLeveler::new(),
             last_vad_prob: 0.0,
-            was_rnnoise_active: false,
+            was_neural_engine: None,
             was_spectral_active: false,
             was_atk_mode: false,
         }
     }
 
-    /// Resets all filter, spectral, RNNoise, living tracker, expander, and AGC state.
+    /// Zero-alloc swap to install a lazily initialized `DeepFilterNet3` model.
+    /// Returns any previously installed model so it can be dropped off the RT thread.
+    pub fn install_dfnet3(&mut self, mut model: Box<DfNet3Denoiser>) -> Option<Box<DfNet3Denoiser>> {
+        model.flush_silence();
+        self.dfnet3.replace(model)
+    }
+
+    /// Recovers the installed `DeepFilterNet3` model (e.g., across device restarts).
+    pub fn take_dfnet3(&mut self) -> Option<Box<DfNet3Denoiser>> {
+        if self.was_neural_engine == Some(NeuralEngine::DeepFilterNet3) {
+            self.was_neural_engine = None;
+        }
+        self.dfnet3.take()
+    }
+
+    #[inline]
+    pub fn has_dfnet3(&self) -> bool {
+        self.dfnet3.is_some()
+    }
+
+    /// Resets all filter, spectral, RNNoise, DFNet3, living tracker, expander, and AGC state.
     pub fn reset(&mut self) {
         self.hpf.reset();
         self.lpf.reset();
         self.spectral.reset();
         self.denoiser.reset();
+        if let Some(df3) = self.dfnet3.as_mut() {
+            df3.flush_silence();
+        }
         self.living_floor.reset();
         self.expander.reset();
         self.atk_stage1.reset();
         self.atk_stage2.reset();
         self.leveler.reset();
         self.last_vad_prob = 0.0;
-        self.was_rnnoise_active = false;
+        self.was_neural_engine = None;
         self.was_spectral_active = false;
         self.was_atk_mode = false;
     }
@@ -397,24 +473,52 @@ impl DspChain {
             calibrated: self.spectral.is_calibrated(),
         };
 
+        let mut active_neural_engine = NeuralEngine::Rnnoise;
+
         if params.clean_voice_enabled {
             let spectral_active = params.spectral_strength > 1e-4 || self.spectral.calibration_active();
-            let rnnoise_active = params.rnnoise_enabled && params.rnnoise_strength > 1e-4;
-            let entering_rnnoise = rnnoise_active && !self.was_rnnoise_active;
+            let neural_enabled = params.rnnoise_enabled
+                && (params.neural_engine == NeuralEngine::DeepFilterNet3
+                    || params.rnnoise_strength > 1e-4);
+
+            // Strict mutual exclusion: only ONE neural engine runs per 480-sample frame.
+            // If Studio (DFNet3) is requested while lazily initializing, seamlessly fall
+            // back to Fast (RNNoise) until `install_dfnet3()` completes.
+            let desired_engine = if !neural_enabled {
+                None
+            } else if params.neural_engine == NeuralEngine::DeepFilterNet3 && self.dfnet3.is_some()
+            {
+                Some(NeuralEngine::DeepFilterNet3)
+            } else {
+                Some(NeuralEngine::Rnnoise)
+            };
+
+            let switching_engine = desired_engine.is_some() && desired_engine != self.was_neural_engine;
+            let entering_from_off = desired_engine.is_some() && self.was_neural_engine.is_none();
             let entering_spectral = spectral_active && !self.was_spectral_active;
 
-            if entering_rnnoise || entering_spectral {
+            if entering_from_off || entering_spectral {
                 self.hpf.reset();
                 self.lpf.reset();
                 if entering_spectral {
                     self.spectral.clear_ola();
                     self.was_spectral_active = true;
                 }
-                if entering_rnnoise {
-                    self.denoiser.flush_silence();
-                    self.was_rnnoise_active = true;
+            }
+
+            if switching_engine {
+                match desired_engine {
+                    Some(NeuralEngine::Rnnoise) => self.denoiser.flush_silence(),
+                    Some(NeuralEngine::DeepFilterNet3) => {
+                        if let Some(df3) = self.dfnet3.as_mut() {
+                            df3.flush_silence();
+                        }
+                    }
+                    None => {}
                 }
             }
+            self.was_neural_engine = desired_engine;
+            active_neural_engine = desired_engine.unwrap_or(NeuralEngine::Rnnoise);
 
             // 2. 80 Hz HPF + optional 14 kHz ultrasonic de-hiss LPF.
             self.hpf.process_block(samples);
@@ -435,33 +539,51 @@ impl DspChain {
                 self.was_spectral_active = false;
             }
 
-            // 4 & 5. Pre-leveled RNNoise + Living Self-Adapting Hybrid ATK / Smooth Expander.
+            // 4 & 5. Mutually exclusive neural core (RNNoise OR DeepFilterNet3) + Living Hybrid gate.
             let rnn_nr_db: f32;
             let mut gate_gr_db = 0.0_f32;
             let fallback_floor_db = self.living_floor.noise_floor_db();
+            let rnnoise_fallback_mix = if params.neural_engine == NeuralEngine::DeepFilterNet3 {
+                1.0
+            } else {
+                params.rnnoise_strength
+            };
 
-            let run_rnnoise = |denoiser: &mut Denoiser,
-                               was_active: &mut bool,
-                               buf: &mut [f32; RNNOISE_FRAME_SIZE]|
+            let run_neural = |denoiser: &mut Denoiser,
+                              dfnet3: &mut Option<Box<DfNet3Denoiser>>,
+                              buf: &mut [f32; RNNOISE_FRAME_SIZE]|
              -> (f32, f32) {
-                if rnnoise_active {
-                    let info = denoiser.process_frame(buf, params.rnnoise_strength);
-                    if entering_rnnoise {
-                        for (i, s) in buf.iter_mut().take(48).enumerate() {
-                            *s *= (i as f32 + 1.0) / 48.0;
+                let (v, r) = match desired_engine {
+                    Some(NeuralEngine::Rnnoise) => {
+                        let info = denoiser.process_frame(buf, rnnoise_fallback_mix);
+                        (info.vad_prob, info.reduction_db)
+                    }
+                    Some(NeuralEngine::DeepFilterNet3) => {
+                        if let Some(df3) = dfnet3.as_mut() {
+                            let info = df3.process_frame(buf, params.dfnet3_atten_lim_db);
+                            (info.vad_prob, info.reduction_db)
+                        } else {
+                            (0.0, 0.0)
                         }
                     }
-                    (info.vad_prob, info.reduction_db)
-                } else {
-                    *was_active = false;
-                    // Fallback speech likelihood when RNNoise is bypassed (Light mode).
-                    let est_vad = if input_db > (fallback_floor_db + 10.0) {
-                        0.75
-                    } else {
-                        0.0
-                    };
-                    (est_vad, 0.0)
+                    None => {
+                        // Fallback speech likelihood when AI is bypassed (Light mode).
+                        let est_vad = if input_db > (fallback_floor_db + 10.0) {
+                            0.75
+                        } else {
+                            0.0
+                        };
+                        (est_vad, 0.0)
+                    }
+                };
+
+                if switching_engine {
+                    // 1 ms linear fade-in guarantees click-free live engine switching.
+                    for (i, s) in buf.iter_mut().take(48).enumerate() {
+                        *s *= (i as f32 + 1.0) / 48.0;
+                    }
                 }
+                (v, r)
             };
 
             let frame_rms_db = |buf: &[f32; RNNOISE_FRAME_SIZE]| -> f32 {
@@ -515,12 +637,12 @@ impl DspChain {
                             max_atten2,
                             self.last_vad_prob,
                         );
-                        let (v, r) = run_rnnoise(&mut self.denoiser, &mut self.was_rnnoise_active, samples);
+                        let (v, r) = run_neural(&mut self.denoiser, &mut self.dfnet3, samples);
                         vad_prob = v;
                         rnn_nr_db = r;
                     } else {
-                        // Living Hybrid default: Spectral -> RNNoise -> Living Dual ATK.
-                        let (v, r) = run_rnnoise(&mut self.denoiser, &mut self.was_rnnoise_active, samples);
+                        // Living Hybrid default: Spectral -> (RNNoise | DFNet3) -> Living Dual ATK.
+                        let (v, r) = run_neural(&mut self.denoiser, &mut self.dfnet3, samples);
                         vad_prob = v;
                         rnn_nr_db = r;
 
@@ -555,7 +677,7 @@ impl DspChain {
                 }
                 ExpanderMode::Standard => {
                     self.was_atk_mode = false;
-                    let (v, r) = run_rnnoise(&mut self.denoiser, &mut self.was_rnnoise_active, samples);
+                    let (v, r) = run_neural(&mut self.denoiser, &mut self.dfnet3, samples);
                     vad_prob = v;
                     rnn_nr_db = r;
 
@@ -595,7 +717,7 @@ impl DspChain {
 
             noise_reduction_db = (spec_nr_db + rnn_nr_db + gate_gr_db).clamp(0.0, 60.0);
         } else {
-            self.was_rnnoise_active = false;
+            self.was_neural_engine = None;
             self.was_spectral_active = false;
             self.was_atk_mode = false;
             self.last_vad_prob = 0.0;
@@ -623,6 +745,7 @@ impl DspChain {
             calibration_active: spectral_info.calibration_active,
             calibration_progress: spectral_info.calibration_progress,
             calibrated: spectral_info.calibrated,
+            active_neural_engine,
         }
     }
 }
@@ -1839,6 +1962,298 @@ mod tests {
         assert!(
             strong_hf >= bal_hf - 0.5,
             "Expected Strong HF suppression ({strong_hf:.2} dB) >= Balanced ({bal_hf:.2} dB)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.3.0 — Mutually Exclusive RNNoise vs DeepFilterNet3 Test Suite
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dfnet3_lazy_fallback_stays_on_rnnoise_until_installed() {
+        let mut chain = DspChain::new();
+        assert!(!chain.has_dfnet3());
+
+        let mut params = Preset::Balanced.params();
+        params.neural_engine = NeuralEngine::DeepFilterNet3;
+        params.spectral_strength = 0.20;
+
+        let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+        let speech = speech_proxy(RNNOISE_FRAME_SIZE, 0.25);
+        frame.copy_from_slice(&speech);
+
+        let meter = chain.process_frame_480(&mut frame, &params);
+        assert_eq!(
+            meter.active_neural_engine,
+            NeuralEngine::Rnnoise,
+            "Expected graceful fallback to RNNoise before DFNet3 is lazily loaded"
+        );
+        assert!(frame.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[cfg(feature = "dfnet3")]
+    #[test]
+    fn dfnet3_mutual_exclusion_and_click_free_live_switching() {
+        let mut chain = DspChain::new();
+        let df3 = Box::new(DfNet3Denoiser::new().expect("DFNet3 init should succeed"));
+        chain.install_dfnet3(df3);
+        assert!(chain.has_dfnet3());
+
+        let mut fast = Preset::Balanced.params();
+        fast.neural_engine = NeuralEngine::Rnnoise;
+        fast.spectral_strength = 0.72;
+
+        let mut studio = Preset::Balanced.params();
+        studio.neural_engine = NeuralEngine::DeepFilterNet3;
+        studio.spectral_strength = 0.20;
+
+        let speech = speech_proxy(200 * RNNOISE_FRAME_SIZE, 0.28);
+        let mut rng = XorShift32::new(0xDF30_1001);
+        let mut out_all = Vec::with_capacity(200 * RNNOISE_FRAME_SIZE);
+        let mut prev_tail = 0.0_f32;
+
+        for f in 0..200 {
+            let active = if (f / 50) % 2 == 0 { &fast } else { &studio };
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for (i, s) in frame.iter_mut().enumerate() {
+                *s = speech[f * RNNOISE_FRAME_SIZE + i] + rng.next_f32() * 0.02;
+            }
+            let m = chain.process_frame_480(&mut frame, active);
+            assert_eq!(
+                m.active_neural_engine, active.neural_engine,
+                "Frame {f}: active engine mismatch"
+            );
+            assert!(frame.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            if f > 0 && f % 50 == 0 {
+                // Fade-in ensures zero hard pop/step discontinuity on live switch.
+                let step = (frame[0] - prev_tail).abs();
+                assert!(
+                    step < 0.65,
+                    "Pop detected at engine switch frame {f}: step={step:.3}"
+                );
+            }
+            prev_tail = frame[RNNOISE_FRAME_SIZE - 1];
+            out_all.extend_from_slice(&frame);
+        }
+
+        // Recovering model preserves it across device restarts.
+        let recovered = chain.take_dfnet3();
+        assert!(recovered.is_some());
+        assert!(!chain.has_dfnet3());
+    }
+
+    #[cfg(feature = "dfnet3")]
+    #[test]
+    fn dfnet3_heavy_headset_preamp_hiss_plus_speech() {
+        let mut chain = DspChain::new();
+        let df3 = Box::new(DfNet3Denoiser::new().expect("DFNet3 init should succeed"));
+        chain.install_dfnet3(df3);
+
+        let mut params = Preset::Balanced.params();
+        params.neural_engine = NeuralEngine::DeepFilterNet3;
+        params.spectral_strength = 0.20; // gentle Studio pre-de-hiss
+
+        let mut rng = XorShift32::new(0xDEAD_BEEF);
+        let noise_amp = db_to_linear(-24.0) * 3.0_f32.sqrt();
+        let total_frames = 340;
+        let speech = speech_proxy(120 * RNNOISE_FRAME_SIZE, 0.35);
+
+        let mut in_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut out_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut voice_only = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+
+        for f in 0..total_frames {
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for (i, s) in frame.iter_mut().enumerate() {
+                let n = rng.next_f32() * noise_amp;
+                let v = if (100..220).contains(&f) {
+                    speech[(f - 100) * RNNOISE_FRAME_SIZE + i]
+                } else {
+                    0.0
+                };
+                voice_only.push(v);
+                *s = v + n;
+            }
+            in_all.extend_from_slice(&frame);
+            let m = chain.process_frame_480(&mut frame, &params);
+            assert_eq!(m.active_neural_engine, NeuralEngine::DeepFilterNet3);
+            out_all.extend_from_slice(&frame);
+        }
+
+        let floor_rng = (280 * RNNOISE_FRAME_SIZE)..(340 * RNNOISE_FRAME_SIZE);
+        let floor_atten =
+            20.0 * (rms(&in_all[floor_rng.clone()]) / rms(&out_all[floor_rng]).max(1e-9)).log10();
+
+        let sp_rng = (130 * RNNOISE_FRAME_SIZE)..(215 * RNNOISE_FRAME_SIZE);
+        let hf_atten = 20.0
+            * (high_band_rms(&in_all[sp_rng.clone()])
+                / high_band_rms(&out_all[sp_rng.clone()]).max(1e-9))
+            .log10();
+        let sp_delta =
+            20.0 * (rms(&out_all[sp_rng.clone()]) / rms(&voice_only[sp_rng]).max(1e-9)).log10();
+
+        println!(
+            "[Studio:DFNet3:HeavyHiss] floor_atten={floor_atten:.2} dB | hf_hiss_during_speech={hf_atten:.2} dB | speech_vs_clean={sp_delta:+.2} dB | peak={:.4}",
+            max_abs(&out_all)
+        );
+
+        assert!(
+            floor_atten >= 35.0,
+            "Studio DFNet3 expected >= 35 dB floor suppression on -24 dBFS hiss, got {floor_atten:.2} dB"
+        );
+        assert!(
+            hf_atten >= 20.0,
+            "Studio DFNet3 expected >= 20 dB HF hiss suppression during speech, got {hf_atten:.2} dB"
+        );
+        assert!(
+            sp_delta > -6.0 && sp_delta < 9.0,
+            "Studio DFNet3 speech drifted out of healthy bounds: {sp_delta:+.2} dB"
+        );
+    }
+
+    #[cfg(feature = "dfnet3")]
+    #[test]
+    fn dfnet3_non_stationary_keyboard_and_clutter_suppression() {
+        // Compares Fast (RNNoise) vs Studio (DFNet3) on impulsive mechanical keyboard taps
+        // + low-mid background clutter + room noise.
+        let run_engine = |engine: NeuralEngine, spectral: f32| -> (f32, f32, f32) {
+            let mut chain = DspChain::new();
+            if engine == NeuralEngine::DeepFilterNet3 {
+                chain.install_dfnet3(Box::new(DfNet3Denoiser::new().expect("DFNet3 init")));
+            }
+            let mut params = Preset::Balanced.params();
+            params.neural_engine = engine;
+            params.spectral_strength = spectral;
+
+            let mut rng = XorShift32::new(0xC1A7_7E12);
+            let total_frames = 340;
+            let speech = speech_proxy(120 * RNNOISE_FRAME_SIZE, 0.25);
+
+            let mut noise_only_in = Vec::new();
+            let mut noise_only_out = Vec::new();
+            let mut voice_only = Vec::new();
+            let mut out_all = Vec::new();
+
+            for f in 0..total_frames {
+                let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+                // Inject periodic sharp keyboard clicks every 250 ms during noise-only regions.
+                let is_click_frame = f % 25 == 5;
+                for (i, s) in frame.iter_mut().enumerate() {
+                    let room = rng.next_f32() * 0.025;
+                    let click = if is_click_frame && i < 140 {
+                        let decay = 1.0 - (i as f32 / 140.0);
+                        0.30 * decay * ((i as f32 * 0.72).sin() + 0.5 * (i as f32 * 1.41).sin())
+                    } else {
+                        0.0
+                    };
+                    let v = if (100..220).contains(&f) {
+                        speech[(f - 100) * RNNOISE_FRAME_SIZE + i]
+                    } else {
+                        0.0
+                    };
+                    voice_only.push(v);
+                    *s = v + room + click;
+                    if f >= 240 && f < 340 {
+                        noise_only_in.push(room + click);
+                    }
+                }
+                let _ = chain.process_frame_480(&mut frame, &params);
+                out_all.extend_from_slice(&frame);
+                if f >= 240 && f < 340 {
+                    noise_only_out.extend_from_slice(&frame);
+                }
+            }
+
+            let clutter_atten =
+                20.0 * (rms(&noise_only_in) / rms(&noise_only_out).max(1e-9)).log10();
+            let sp_rng = (130 * RNNOISE_FRAME_SIZE)..(215 * RNNOISE_FRAME_SIZE);
+            let sp_delta =
+                20.0 * (rms(&out_all[sp_rng.clone()]) / rms(&voice_only[sp_rng]).max(1e-9)).log10();
+            let peak = max_abs(&out_all);
+            (clutter_atten, sp_delta, peak)
+        };
+
+        let (fast_atten, fast_sp, fast_pk) = run_engine(NeuralEngine::Rnnoise, 0.72);
+        let (studio_atten, studio_sp, studio_pk) = run_engine(NeuralEngine::DeepFilterNet3, 0.20);
+
+        println!(
+            "[Compare:Fast   ] keyboard_clutter_atten={fast_atten:.2} dB | speech_delta={fast_sp:+.2} dB | peak={fast_pk:.4}"
+        );
+        println!(
+            "[Compare:Studio ] keyboard_clutter_atten={studio_atten:.2} dB | speech_delta={studio_sp:+.2} dB | peak={studio_pk:.4}"
+        );
+
+        assert!(
+            studio_atten >= 25.0,
+            "Expected Studio DFNet3 >= 25 dB keyboard/clutter suppression, got {studio_atten:.2} dB"
+        );
+        assert!(studio_pk <= 1.0 && fast_pk <= 1.0);
+    }
+
+    #[cfg(feature = "dfnet3")]
+    #[test]
+    fn dfnet3_quiet_voice_negative_snr_with_lsnr_vad_bridge() {
+        let mut chain = DspChain::new();
+        chain.install_dfnet3(Box::new(DfNet3Denoiser::new().expect("DFNet3 init")));
+
+        let mut params = Preset::Balanced.params();
+        params.neural_engine = NeuralEngine::DeepFilterNet3;
+        params.spectral_strength = 0.20;
+
+        let mut rng = XorShift32::new(0x50F7_A1CE);
+        let noise_amp = db_to_linear(-30.0) * 3.0_f32.sqrt();
+        let speech = speech_proxy(120 * RNNOISE_FRAME_SIZE, 0.055);
+        let total_frames = 320;
+
+        let mut in_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut out_all = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut voice_only = Vec::with_capacity(total_frames * RNNOISE_FRAME_SIZE);
+        let mut max_vad = 0.0_f32;
+
+        for f in 0..total_frames {
+            let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+            for (i, s) in frame.iter_mut().enumerate() {
+                let n = rng.next_f32() * noise_amp;
+                let v = if (100..220).contains(&f) {
+                    speech[(f - 100) * RNNOISE_FRAME_SIZE + i]
+                } else {
+                    0.0
+                };
+                voice_only.push(v);
+                *s = v + n;
+            }
+            in_all.extend_from_slice(&frame);
+            let m = chain.process_frame_480(&mut frame, &params);
+            if (115..215).contains(&f) {
+                max_vad = max_vad.max(m.vad_prob);
+            }
+            out_all.extend_from_slice(&frame);
+        }
+
+        // Account for ~40–50 ms algorithmic delay (Spectral 10 ms + DFNet3 40 ms).
+        let body_in = rms(&voice_only[(130 * RNNOISE_FRAME_SIZE)..(210 * RNNOISE_FRAME_SIZE)]);
+        let body_out = rms(&out_all[(135 * RNNOISE_FRAME_SIZE)..(215 * RNNOISE_FRAME_SIZE)]);
+        let body_delta = 20.0 * (body_out / body_in.max(1e-9)).log10();
+
+        let tail_in = rms(&in_all[(270 * RNNOISE_FRAME_SIZE)..(320 * RNNOISE_FRAME_SIZE)]);
+        let tail_out = rms(&out_all[(270 * RNNOISE_FRAME_SIZE)..(320 * RNNOISE_FRAME_SIZE)]);
+        let tail_atten = 20.0 * (tail_in / tail_out.max(1e-9)).log10();
+
+        println!(
+            "[Studio:DFNet3:QuietVoice] max_lsnr_vad={max_vad:.2} | body_delta={body_delta:+.2} dB | tail_atten={tail_atten:.2} dB"
+        );
+
+        assert!(
+            max_vad > 0.5,
+            "Expected LSNR->VAD bridge to detect quiet speech (>0.5), got {max_vad:.2}"
+        );
+        assert!(
+            body_delta > -4.0,
+            "Studio DFNet3 overly attenuated quiet speech: {body_delta:+.2} dB"
+        );
+        assert!(
+            tail_atten > 30.0,
+            "Studio DFNet3 tail silence suppression too low: {tail_atten:.2} dB"
         );
     }
 }

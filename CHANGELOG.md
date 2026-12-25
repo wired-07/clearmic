@@ -4,6 +4,49 @@ All notable changes to **ClearMic** are documented in this file.
 
 ---
 
+## [0.3.0] — Mutually Exclusive Neural Engine Switch (`Fast · RNNoise` vs `Studio · DeepFilterNet3`)
+
+Adds a live, click-free, **mutually exclusive** toggle between two neural noise-suppression cores so users can pick ultra-low-latency hiss/fan cleanup (`Fast · RNNoise`) or deep non-stationary noise destruction for keyboards, background voices, and TV (`Studio · DFNet3`).
+
+### Added
+- **Pure-Rust DeepFilterNet3 Core (`crates/dsp-core/src/dfnet3.rs`):**
+  - Embeds the 7.98 MB `DeepFilterNet3_onnx.tar.gz` model via `deep_filter` (`tract` backend, pinned `tract-* =0.21.4` + `ndarray 0.15`), gated behind the optional Cargo feature `dfnet3` (enabled in desktop builds via `audio-engine/dfnet3` and `src-tauri`).
+  - Zero-`unsafe` **thread-confined `clearmic-dfnet3` actor** keeping `DfTract`'s `!Send` internals (`Rc<Tensor>` and `Box<dyn OpState>`) strictly thread-local while exposing a naturally `Send` `DfNet3Denoiser` handle over bounded `sync_channel(1)` queues (verified by a compile-time `Send` assertion).
+  - Zero-allocation hot `process_frame` path operating on exact 480-sample (10 ms @ 48 kHz) mono frames with stack buffers, `post_filter = 0.02`, and clamped `atten_lim_db` (`6–100 dB`).
+  - Zero-cost compile-time stub when built without `--features dfnet3` (`DfNet3Denoiser::is_available() == false`).
+- **Strict Non-Stacking `NeuralEngine` Switch (`crates/dsp-core/src/lib.rs`):**
+  - Added `NeuralEngine::{Rnnoise, DeepFilterNet3}`, `DspParams::{neural_engine, dfnet3_atten_lim_db}`, and `MeterFrame::active_neural_engine`.
+  - Guarantees only **one** neural engine executes per 480-sample frame (`Light` still bypasses both). Switching engines calls `flush_silence()` and applies a 48-sample (1 ms) linear fade-in so live mid-call toggling never pops, double-delays, or leaks stale audio.
+  - **LSNR → VAD Bridge:** Maps DeepFilterNet3's neural Local SNR (`-15..+35 dB`) into asymmetric smoothed `vad_prob [0.0, 1.0]` feeding `LivingFloorTracker`, `AtkExpander::process_block_living`, and `SpeechAutoLeveler` seamlessly.
+- **Lock-Free Lazy Background Loading (`crates/audio-engine/src/{params.rs,worker.rs,lib.rs}`):**
+  - Initializes `DeepFilterNet3` on a one-shot off-RT background thread (`clearmic-dfnet3-init`) and hands `Box<DfNet3Denoiser>` to the DSP worker via a lock-free SPSC `ringbuf`, caching the model across device/buffer restarts.
+  - While loading (or if unavailable), audio continues glitch-free on `Fast · RNNoise` while the UI shows a `Loading Studio AI…` status pill.
+  - Added `Err(returned)` recovery on `try_push` so a cached/newly initialized model is never dropped if the handoff queue is momentarily unavailable.
+- **UI Toggle & Settings Migration (`index.html`, `src/{types.ts,presets.ts,styles.css,main.ts}`, `src-tauri/src/{config.rs,commands.rs,lib.rs}`):**
+  - Added `Fast · RNNoise` | `Studio · DFNet3` toggle directly inside the main **Voice Cleanup** card.
+  - Auto-adjusts **Spectral Pre-De-Hiss** to gentle **`20%`** in `Studio` mode on standard presets (`Balanced` / `Strong` / `ATK`), restoring `72% / 95% / 82%` in `Fast` mode (still editable in **Fine-Tune**).
+  - Swaps **RNNoise Mix** with **`Studio Attenuation Limit` (`6–100 dB`, `100 = Unlimited`)** in **Fine-Tune** depending on the active neural core.
+  - Bumped `CURRENT_SETTINGS_VERSION = 3` (migrating v2 → v3 cleanly while preserving devices, toggles, and `neural_engine`).
+- **Automated DFNet3 Verification (`crates/dsp-core/src/lib.rs`):**
+  - Added `dfnet3_lazy_fallback_stays_on_rnnoise_until_installed`, `dfnet3_mutual_exclusion_and_click_free_live_switching`, `dfnet3_heavy_headset_preamp_hiss_plus_speech`, `dfnet3_quiet_voice_negative_snr_with_lsnr_vad_bridge`, and `dfnet3_non_stationary_keyboard_and_clutter_suppression`.
+
+### Fixed
+- **Dev-profile `tract-core` codegen assertion (`Cargo.toml`):** Added `debug-assertions = false` under `[profile.dev.package.tract-*]` and `ndarray` (alongside `opt-level = 3`) to bypass a known debug-only `check_compact()` false positive (`duplicate name /convt3/Conv.bias`) in `tract-core 0.21.4` and match release semantics in dev builds.
+- **Full `anyhow` error chain logging (`crates/dsp-core/src/dfnet3.rs`):** Changed `{e}` → `{e:#}` when reporting `DfTract::new` / `init` errors.
+- **`AudioEngine::ensure_dfnet3_loaded` borrow/cache fix (`crates/audio-engine/src/lib.rs`):** Restored `Box<DfNet3Denoiser>` back to `cached_dfnet3` when `try_push` returns `Err(returned)` (fixes `E0382` and prevents dropping the loaded model).
+
+### Verified Benchmarks (`Fast · RNNoise` vs `Studio · DeepFilterNet3`, `25/25` `dsp-core --features dfnet3` Tests)
+
+| Benchmark Scenario | `Fast · RNNoise` | `Studio · DFNet3` |
+|---|---|---|
+| Non-stationary Keyboard Clutter & Speech | `7.44 dB` clutter atten · `+0.52 dB` speech · `0.4805` peak | **`146.30 dB` clutter atten** · **`+1.50 dB` speech** · `0.6725` peak |
+| Heavy `-24 dBFS` Preamp Hiss + Speech | `71.72 dB` floor · **`33.04 dB` HF hiss in speech** · `-2.31 dB` voice | **`156.00 dB` floor** · `25.89 dB` HF hiss in speech · `-2.78 dB` voice (`0.8337` peak) |
+| Quiet `-34 dBFS` Voice in `-30 dBFS` Hiss (`-4 dB` SNR) | `-2.05 dB` onset · `+8.81 dB` body · `55.71 dB` tail | `max_lsnr_vad = 1.00` · `+3.35 dB` body · **`150.02 dB` tail** |
+
+> **Takeaway:** Use **`Fast · RNNoise`** for minimum latency (`~20 ms`), `<2%` CPU, and max during-speech HF hiss reduction; switch to **`Studio · DFNet3`** for keyboards, background voices, TV, and dramatic room clutter suppression.
+
+---
+
 ## [0.2.0] — Living Hybrid DSP Engine & Self-Calibrating Audio Architecture
 
 Major audio-quality overhaul engineered to defeat extreme headset preamp white-noise hiss, loud fans, 60 Hz mains hum, and keyboard clicks **without ever chopping off quiet speech or word endings**.

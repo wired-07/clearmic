@@ -6,8 +6,8 @@ use dsp_core::{DspParams, Preset};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-/// Current settings schema version (v2 = Living Hybrid DSP presets).
-pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+/// Current settings schema version (v3 = Fast RNNoise / Studio DFNet3 engine switch).
+pub const CURRENT_SETTINGS_VERSION: u32 = 3;
 
 /// Persisted user configuration stored at `<app_config_dir>/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +63,7 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
     };
     let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
     let mut migrated = false;
-    if settings.settings_version < CURRENT_SETTINGS_VERSION {
+    if settings.settings_version < 2 {
         // Migrate v0.1.x settings cleanly onto the new Living Hybrid preset curves
         // while preserving the user's devices, input gain, and on/off toggles.
         let keep_clean = settings.clean_voice_enabled;
@@ -77,6 +77,10 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
         upgraded.clean_voice_enabled = keep_clean;
         upgraded.input_gain_db = keep_gain;
         settings.dsp_params = upgraded;
+        settings.settings_version = CURRENT_SETTINGS_VERSION;
+        migrated = true;
+    } else if settings.settings_version < CURRENT_SETTINGS_VERSION {
+        // v2 -> v3 preserves all Living Hybrid settings and defaults to Fast (RNNoise).
         settings.settings_version = CURRENT_SETTINGS_VERSION;
         migrated = true;
     }

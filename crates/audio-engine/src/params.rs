@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
-use dsp_core::{AtkExpanderParams, DspParams, ExpanderMode, MeterFrame};
+use dsp_core::{
+    AtkExpanderParams, DfNet3Denoiser, DspParams, ExpanderMode, MeterFrame, NeuralEngine,
+};
 use serde::{Deserialize, Serialize};
 
 /// Headphone self-monitoring routing mode.
@@ -128,6 +130,8 @@ pub struct SharedParams {
     rnnoise_enabled: AtomicBool,
     input_gain_db: AtomicU32,
     rnnoise_strength: AtomicU32,
+    neural_engine: AtomicU8,
+    dfnet3_atten_lim_db: AtomicU32,
     spectral_strength: AtomicU32,
     de_hiss_lpf_enabled: AtomicBool,
     auto_level_enabled: AtomicBool,
@@ -160,6 +164,8 @@ impl SharedParams {
             rnnoise_enabled: AtomicBool::new(initial.rnnoise_enabled),
             input_gain_db: AtomicU32::new(initial.input_gain_db.to_bits()),
             rnnoise_strength: AtomicU32::new(initial.rnnoise_strength.to_bits()),
+            neural_engine: AtomicU8::new(initial.neural_engine.as_u8()),
+            dfnet3_atten_lim_db: AtomicU32::new(initial.dfnet3_atten_lim_db.to_bits()),
             spectral_strength: AtomicU32::new(initial.spectral_strength.to_bits()),
             de_hiss_lpf_enabled: AtomicBool::new(initial.de_hiss_lpf_enabled),
             auto_level_enabled: AtomicBool::new(initial.auto_level_enabled),
@@ -197,6 +203,12 @@ impl SharedParams {
             .store(p.input_gain_db.clamp(-24.0, 24.0).to_bits(), Ordering::Relaxed);
         self.rnnoise_strength
             .store(p.rnnoise_strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.neural_engine
+            .store(p.neural_engine.as_u8(), Ordering::Relaxed);
+        self.dfnet3_atten_lim_db.store(
+            p.dfnet3_atten_lim_db.clamp(6.0, 100.0).to_bits(),
+            Ordering::Relaxed,
+        );
         self.spectral_strength
             .store(p.spectral_strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         self.de_hiss_lpf_enabled
@@ -245,6 +257,8 @@ impl SharedParams {
             rnnoise_enabled: self.rnnoise_enabled.load(Ordering::Relaxed),
             input_gain_db: f32::from_bits(self.input_gain_db.load(Ordering::Relaxed)),
             rnnoise_strength: f32::from_bits(self.rnnoise_strength.load(Ordering::Relaxed)),
+            neural_engine: NeuralEngine::from_u8(self.neural_engine.load(Ordering::Relaxed)),
+            dfnet3_atten_lim_db: f32::from_bits(self.dfnet3_atten_lim_db.load(Ordering::Relaxed)),
             spectral_strength: f32::from_bits(self.spectral_strength.load(Ordering::Relaxed)),
             de_hiss_lpf_enabled: self.de_hiss_lpf_enabled.load(Ordering::Relaxed),
             auto_level_enabled: self.auto_level_enabled.load(Ordering::Relaxed),
@@ -349,6 +363,11 @@ impl SharedParams {
     pub fn reset_calibration_epoch(&self) -> u64 {
         self.reset_calibration_epoch.load(Ordering::Acquire)
     }
+
+    #[inline]
+    pub fn neural_engine(&self) -> NeuralEngine {
+        NeuralEngine::from_u8(self.neural_engine.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for SharedParams {
@@ -369,6 +388,8 @@ pub struct SharedMeters {
     calibration_active: AtomicBool,
     calibration_progress: AtomicU32,
     calibrated: AtomicBool,
+    dfnet3_loading: AtomicBool,
+    active_neural_engine: AtomicU8,
 
     input_heartbeat_frames: AtomicU64,
     discord_heartbeat_frames: AtomicU64,
@@ -398,6 +419,8 @@ impl SharedMeters {
             calibration_active: AtomicBool::new(false),
             calibration_progress: AtomicU32::new(0.0_f32.to_bits()),
             calibrated: AtomicBool::new(false),
+            dfnet3_loading: AtomicBool::new(false),
+            active_neural_engine: AtomicU8::new(NeuralEngine::Rnnoise.as_u8()),
             input_heartbeat_frames: AtomicU64::new(0),
             discord_heartbeat_frames: AtomicU64::new(0),
             monitor_heartbeat_frames: AtomicU64::new(0),
@@ -438,6 +461,8 @@ impl SharedMeters {
             .store(frame.calibration_progress.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         self.calibrated
             .store(frame.calibrated, Ordering::Relaxed);
+        self.active_neural_engine
+            .store(frame.active_neural_engine.as_u8(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -514,6 +539,16 @@ impl SharedMeters {
         self.input_stalled.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub fn set_dfnet3_loading(&self, loading: bool) {
+        self.dfnet3_loading.store(loading, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dfnet3_loading(&self) -> bool {
+        self.dfnet3_loading.load(Ordering::Relaxed)
+    }
+
     /// Records a stream error without blocking inside `cpal`'s error callback.
     pub fn record_stream_error(&self, kind: StreamKind, msg: String) {
         self.stream_error_kind.store(kind as u8, Ordering::Relaxed);
@@ -570,6 +605,11 @@ impl SharedMeters {
             calibration_active: self.calibration_active.load(Ordering::Relaxed),
             calibration_progress: f32::from_bits(self.calibration_progress.load(Ordering::Relaxed)),
             calibrated: self.calibrated.load(Ordering::Relaxed),
+            dfnet3_available: DfNet3Denoiser::is_available(),
+            dfnet3_loading: self.dfnet3_loading.load(Ordering::Relaxed),
+            active_neural_engine: NeuralEngine::from_u8(
+                self.active_neural_engine.load(Ordering::Relaxed),
+            ),
             input_overruns,
             discord_underruns,
             monitor_underruns,
@@ -600,6 +640,9 @@ pub struct MeterSnapshot {
     pub calibration_active: bool,
     pub calibration_progress: f32,
     pub calibrated: bool,
+    pub dfnet3_available: bool,
+    pub dfnet3_loading: bool,
+    pub active_neural_engine: NeuralEngine,
     pub input_overruns: u64,
     pub discord_underruns: u64,
     pub monitor_underruns: u64,

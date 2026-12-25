@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+dfnet3 = ["dsp-core/dfnet3"]
+
 [dependencies]
 dsp-core = { workspace = true }
 cpal = { workspace = true }

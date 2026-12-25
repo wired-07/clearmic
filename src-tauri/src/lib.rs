@@ -140,6 +140,9 @@ pub fn run() {
                     startup_error = Some(err.to_string());
                 }
             }
+            if settings.dsp_params.neural_engine == dsp_core::NeuralEngine::DeepFilterNet3 {
+                engine.ensure_dfnet3_loaded();
+            }
 
             app.manage(AppState {
                 engine: Mutex::new(engine),

@@ -32,6 +32,7 @@ export interface AudioDeviceList {
 export type Preset = "light" | "balanced" | "strong" | "atk" | "custom";
 export type MonitorMode = "processed" | "raw";
 export type ExpanderMode = "standard" | "atk_dual";
+export type NeuralEngine = "rnnoise" | "deep_filter_net3";
 
 export interface AtkExpanderParams {
   enabled: boolean;
@@ -47,6 +48,8 @@ export interface DspParams {
   rnnoise_enabled: boolean;
   input_gain_db: number;
   rnnoise_strength: number;
+  neural_engine: NeuralEngine;
+  dfnet3_atten_lim_db: number;
   spectral_strength: number;
   de_hiss_lpf_enabled: boolean;
   auto_level_enabled: boolean;
@@ -104,6 +107,9 @@ export interface MeterSnapshot {
   calibration_active: boolean;
   calibration_progress: number;
   calibrated: boolean;
+  dfnet3_available: boolean;
+  dfnet3_loading: boolean;
+  active_neural_engine: NeuralEngine;
   input_overruns: number;
   discord_underruns: number;
   monitor_underruns: number;

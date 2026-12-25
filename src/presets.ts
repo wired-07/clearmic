@@ -1,4 +1,4 @@
-import type { AtkExpanderParams, DspParams, Preset } from "./types";
+import type { AtkExpanderParams, DspParams, NeuralEngine, Preset } from "./types";
 
 export const DEFAULT_ATK_STAGE1: AtkExpanderParams = {
   enabled: true,
@@ -47,6 +47,23 @@ export function formatAtkSoftness(softness: number): string {
   return `${Math.round(s * 100)}%`;
 }
 
+/** Optimal 481-bin spectral pre-de-hiss level per preset and neural engine. */
+export function defaultSpectralForEngine(
+  preset: Exclude<Preset, "custom">,
+  engine: NeuralEngine,
+): number {
+  if (preset === "light") return 0.0;
+  if (engine === "deep_filter_net3") return 0.2;
+  switch (preset) {
+    case "balanced":
+      return 0.72;
+    case "strong":
+      return 0.95;
+    case "atk":
+      return 0.82;
+  }
+}
+
 export const PRESET_PARAMS: Record<
   Exclude<Preset, "custom">,
   Omit<DspParams, "clean_voice_enabled" | "input_gain_db">
@@ -54,6 +71,8 @@ export const PRESET_PARAMS: Record<
   light: {
     rnnoise_enabled: false,
     rnnoise_strength: 0.0,
+    neural_engine: "rnnoise",
+    dfnet3_atten_lim_db: 100,
     spectral_strength: 0.0,
     de_hiss_lpf_enabled: true,
     auto_level_enabled: false,
@@ -83,6 +102,8 @@ export const PRESET_PARAMS: Record<
   balanced: {
     rnnoise_enabled: true,
     rnnoise_strength: 1.0,
+    neural_engine: "rnnoise",
+    dfnet3_atten_lim_db: 100,
     spectral_strength: 0.72,
     de_hiss_lpf_enabled: true,
     auto_level_enabled: true,
@@ -116,6 +137,8 @@ export const PRESET_PARAMS: Record<
   strong: {
     rnnoise_enabled: true,
     rnnoise_strength: 1.0,
+    neural_engine: "rnnoise",
+    dfnet3_atten_lim_db: 100,
     spectral_strength: 0.95,
     de_hiss_lpf_enabled: true,
     auto_level_enabled: true,
@@ -149,6 +172,8 @@ export const PRESET_PARAMS: Record<
   atk: {
     rnnoise_enabled: true,
     rnnoise_strength: 1.0,
+    neural_engine: "rnnoise",
+    dfnet3_atten_lim_db: 100,
     spectral_strength: 0.82,
     de_hiss_lpf_enabled: true,
     auto_level_enabled: true,
@@ -176,8 +201,12 @@ export const PRESET_CAPTIONS: Record<Preset, string> = {
 
 export function applyPreset(current: DspParams, preset: Exclude<Preset, "custom">): DspParams {
   const base = PRESET_PARAMS[preset];
+  const neural_engine = current.neural_engine ?? "rnnoise";
   return {
     ...base,
+    neural_engine,
+    dfnet3_atten_lim_db: current.dfnet3_atten_lim_db ?? 100,
+    spectral_strength: defaultSpectralForEngine(preset, neural_engine),
     atk_stage1: { ...base.atk_stage1 },
     atk_stage2: { ...base.atk_stage2 },
     clean_voice_enabled: current.clean_voice_enabled,

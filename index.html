@@ -96,6 +96,28 @@
           <button type="button" class="seg-btn" data-preset="atk">ATK</button>
         </div>
 
+        <div class="engine-row" id="engine-row">
+          <div class="segmented engine-seg" id="neural-engine-group" role="group" aria-label="AI noise engine">
+            <button
+              type="button"
+              class="seg-btn active"
+              data-engine="rnnoise"
+              title="~20 ms latency · <2% CPU · great for steady hiss & fans"
+            >
+              Fast · RNNoise
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              data-engine="deep_filter_net3"
+              title="~40 ms latency · best for keyboards, TV & background voices"
+            >
+              Studio · DFNet3
+            </button>
+          </div>
+          <span class="engine-badge hidden" id="engine-loading-badge">Loading Studio AI…</span>
+        </div>
+
         <div class="cal-row" id="cal-row">
           <button type="button" class="cal-btn" id="calibrate-btn" title="Stay silent for 2 seconds to lock an exact hiss profile for this mic">
             <span class="cal-dot" id="cal-dot"></span>
@@ -270,9 +292,17 @@
           <div class="field-group" id="ft-rnnoise-mix-group">
             <div class="slider-header">
               <label class="field-label" for="ft-rnnoise">RNNoise Mix (Phase-Aligned)</label>
-              <span class="slider-value" id="ft-rnnoise-val">90%</span>
+              <span class="slider-value" id="ft-rnnoise-val">100%</span>
             </div>
-            <input type="range" id="ft-rnnoise" class="range" min="0" max="100" step="1" value="90" />
+            <input type="range" id="ft-rnnoise" class="range" min="0" max="100" step="1" value="100" />
+          </div>
+
+          <div class="field-group hidden" id="ft-dfnet-atten-group">
+            <div class="slider-header">
+              <label class="field-label" for="ft-dfnet-atten">Studio Attenuation Limit</label>
+              <span class="slider-value" id="ft-dfnet-atten-val">Unlimited</span>
+            </div>
+            <input type="range" id="ft-dfnet-atten" class="range" min="6" max="100" step="2" value="100" />
           </div>
 
           <div class="field-group">

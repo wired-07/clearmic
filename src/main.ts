@@ -5,6 +5,7 @@ import {
   atkQuadToValue,
   atkValueToQuad,
   cloneAtkDefaults,
+  defaultSpectralForEngine,
   formatAtkSoftness,
   PRESET_CAPTIONS,
 } from "./presets";
@@ -19,6 +20,7 @@ import type {
   ExpanderMode,
   MeterSnapshot,
   MonitorMode,
+  NeuralEngine,
   Preset,
   StateChangedPayload,
 } from "./types";
@@ -82,6 +84,11 @@ const els = {
   cleanToggle: $<HTMLInputElement>("clean-toggle"),
   cleanSubtitle: $("clean-subtitle"),
   presetButtons: Array.from(document.querySelectorAll<HTMLButtonElement>("#preset-group .seg-btn")),
+  engineRow: $("engine-row"),
+  engineButtons: Array.from(
+    document.querySelectorAll<HTMLButtonElement>("#neural-engine-group .seg-btn"),
+  ),
+  engineLoadingBadge: $("engine-loading-badge"),
   calibrateBtn: $<HTMLButtonElement>("calibrate-btn"),
   calBtnLabel: $("cal-btn-label"),
   calMeta: $("cal-meta"),
@@ -123,6 +130,9 @@ const els = {
   ftRnnoiseMixGroup: $("ft-rnnoise-mix-group"),
   ftRnnoise: $<HTMLInputElement>("ft-rnnoise"),
   ftRnnoiseVal: $("ft-rnnoise-val"),
+  ftDfnetAttenGroup: $("ft-dfnet-atten-group"),
+  ftDfnetAtten: $<HTMLInputElement>("ft-dfnet-atten"),
+  ftDfnetAttenVal: $("ft-dfnet-atten-val"),
 
   expanderModeButtons: Array.from(
     document.querySelectorAll<HTMLButtonElement>("#expander-mode-group .seg-btn"),
@@ -311,10 +321,24 @@ function renderSettings() {
   els.ftHoldVal.textContent = `${holdMs} ms`;
 
   els.ftRnnoiseToggle.checked = p.rnnoise_enabled;
+  const engine: NeuralEngine = p.neural_engine ?? "rnnoise";
+  const isStudio = engine === "deep_filter_net3";
+  els.engineRow.classList.toggle("disabled", !settings.clean_voice_enabled || !p.rnnoise_enabled);
+  for (const btn of els.engineButtons) {
+    btn.classList.toggle("active", btn.dataset.engine === engine);
+  }
+
+  els.ftRnnoiseMixGroup.classList.toggle("hidden", isStudio);
   els.ftRnnoiseMixGroup.classList.toggle("disabled", !p.rnnoise_enabled);
   const rnnPct = Math.round(p.rnnoise_strength * 100);
   els.ftRnnoise.value = String(rnnPct);
   els.ftRnnoiseVal.textContent = `${rnnPct}%`;
+
+  els.ftDfnetAttenGroup.classList.toggle("hidden", !isStudio);
+  els.ftDfnetAttenGroup.classList.toggle("disabled", !p.rnnoise_enabled);
+  const attenLim = Math.round(p.dfnet3_atten_lim_db ?? 100);
+  els.ftDfnetAtten.value = String(attenLim);
+  els.ftDfnetAttenVal.textContent = attenLim >= 98 ? "Unlimited" : `${attenLim} dB`;
 
   // Expander engine & ATK dual sections
   const isAtk = p.expander_mode === "atk_dual";
@@ -397,6 +421,17 @@ function renderMeters(m: MeterSnapshot) {
   if (nrActive) {
     els.nrPill.textContent = `-${m.noise_reduction_db.toFixed(0)} dB`;
   }
+
+  // Update Studio (DFNet3) availability & lazy-loading pill.
+  for (const btn of els.engineButtons) {
+    if (btn.dataset.engine === "deep_filter_net3") {
+      btn.disabled = !m.dfnet3_available;
+      btn.title = m.dfnet3_available
+        ? "~40 ms latency · best for keyboards, TV & background voices"
+        : "Studio (DFNet3) was not compiled into this build";
+    }
+  }
+  els.engineLoadingBadge.classList.toggle("hidden", !m.dfnet3_loading);
 
   // Update Living Calibration pill & live readouts.
   if (m.calibration_active) {
@@ -719,6 +754,25 @@ function wireEvents() {
     });
   }
 
+  for (const btn of els.engineButtons) {
+    btn.addEventListener("click", () => {
+      if (!settings || btn.disabled) return;
+      const nextEngine = btn.dataset.engine as NeuralEngine;
+      if (settings.dsp_params.neural_engine === nextEngine) return;
+      settings.dsp_params.neural_engine = nextEngine;
+      // On standard presets, automatically pair Studio (DFNet3) with gentle 20%
+      // spectral pre-de-hiss and restore full spectral pre-de-hiss for Fast (RNNoise).
+      if (settings.preset !== "custom" && settings.preset !== "light") {
+        settings.dsp_params.spectral_strength = defaultSpectralForEngine(
+          settings.preset,
+          nextEngine,
+        );
+      }
+      renderSettings();
+      scheduleDspSave();
+    });
+  }
+
   els.monitorToggle.addEventListener("change", async () => {
     if (!settings) return;
     const next = els.monitorToggle.checked;
@@ -821,6 +875,14 @@ function wireEvents() {
     markCustomAndSave();
   });
 
+  els.ftDfnetAtten.addEventListener("input", () => {
+    if (!settings) return;
+    const lim = Number(els.ftDfnetAtten.value);
+    settings.dsp_params.dfnet3_atten_lim_db = lim;
+    els.ftDfnetAttenVal.textContent = lim >= 98 ? "Unlimited" : `${lim} dB`;
+    scheduleDspSave();
+  });
+
   for (const btn of els.expanderModeButtons) {
     btn.addEventListener("click", () => {
       if (!settings) return;
@@ -844,7 +906,10 @@ function wireEvents() {
     settings.dsp_params.atk_before_rnnoise = false;
     settings.dsp_params.rnnoise_enabled = true;
     settings.dsp_params.rnnoise_strength = 1.0;
-    settings.dsp_params.spectral_strength = 0.82;
+    settings.dsp_params.spectral_strength = defaultSpectralForEngine(
+      "atk",
+      settings.dsp_params.neural_engine ?? "rnnoise",
+    );
     settings.dsp_params.living_auto_threshold = true;
     settings.dsp_params.auto_level_enabled = true;
     settings.dsp_params.hold_ms = 190;

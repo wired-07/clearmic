@@ -6,7 +6,7 @@ use audio_engine::{
     find_device_info, list_devices, AudioDeviceList, AudioEngine, DeviceRef, EngineStatus,
     MonitorMode, RoutingConfig,
 };
-use dsp_core::{DspParams, Preset};
+use dsp_core::{DspParams, NeuralEngine, Preset};
 use serde::{Deserialize, Serialize};
 use tauri::menu::MenuItem;
 use tauri::{AppHandle, Emitter, Manager, State, Wry};
@@ -424,11 +424,14 @@ pub fn update_dsp_params(
     app: AppHandle,
 ) -> Result<(), String> {
     {
-        let engine = state
+        let mut engine = state
             .engine
             .lock()
             .map_err(|_| "Engine lock poisoned".to_string())?;
         engine.params().store_dsp_params(&params);
+        if params.neural_engine == NeuralEngine::DeepFilterNet3 {
+            engine.ensure_dfnet3_loaded();
+        }
     }
 
     let updated = {

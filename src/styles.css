@@ -695,6 +695,39 @@ body.platform-macos .topbar {
 }
 
 /* Living Calibration Strip */
+.engine-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: opacity 0.15s;
+}
+
+.engine-row.disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.engine-seg .seg-btn {
+  font-size: 11px;
+  padding: 4px 6px;
+}
+
+.engine-seg .seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.engine-badge {
+  align-self: center;
+  font-size: 10px;
+  font-weight: 500;
+  color: #cfe7ff;
+  background: rgba(10, 132, 255, 0.2);
+  border: 1px solid rgba(10, 132, 255, 0.4);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
 .cal-row {
   display: flex;
   align-items: center;

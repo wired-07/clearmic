@@ -21,12 +21,12 @@ pub use resampler::MonoResampler;
 pub use worker::{StallWatchdog, STALL_TIMEOUT};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, Device, Sample, SampleFormat, Stream, StreamConfig};
-use dsp_core::{db_to_linear, DspParams, SoftLimiter, DSP_SAMPLE_RATE};
+use dsp_core::{db_to_linear, DfNet3Denoiser, DspParams, NeuralEngine, SoftLimiter, DSP_SAMPLE_RATE};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,14 @@ pub struct AudioEngine {
     worker_cmd_prod: Option<HeapProd<Option<MonitorWorkerSwap>>>,
     worker_garbage_cons: Option<HeapCons<Option<MonitorWorkerSwap>>>,
 
+    // Lazy off-RT DeepFilterNet3 loader & lock-free handoff (cached across device restarts).
+    cached_dfnet3: Arc<Mutex<Option<Box<DfNet3Denoiser>>>>,
+    dfnet_cmd_prod: Arc<Mutex<Option<HeapProd<Box<DfNet3Denoiser>>>>>,
+    dfnet_garbage_cons: Option<HeapCons<Box<DfNet3Denoiser>>>,
+    active_worker_thread: Arc<Mutex<Option<thread::Thread>>>,
+    dfnet3_loaded_in_worker: Arc<AtomicBool>,
+    dfnet3_init_in_flight: Arc<AtomicBool>,
+
     last_routing: Option<RoutingConfig>,
     input_rate: Option<u32>,
     discord_rate: Option<u32>,
@@ -158,6 +166,12 @@ impl AudioEngine {
             in_garbage_cons: None,
             worker_cmd_prod: None,
             worker_garbage_cons: None,
+            cached_dfnet3: Arc::new(Mutex::new(None)),
+            dfnet_cmd_prod: Arc::new(Mutex::new(None)),
+            dfnet_garbage_cons: None,
+            active_worker_thread: Arc::new(Mutex::new(None)),
+            dfnet3_loaded_in_worker: Arc::new(AtomicBool::new(false)),
+            dfnet3_init_in_flight: Arc::new(AtomicBool::new(false)),
             last_routing: None,
             input_rate: None,
             discord_rate: None,
@@ -188,6 +202,118 @@ impl AudioEngine {
     /// Clears any locked calibration fingerprint and returns to pure auto-tracking.
     pub fn reset_noise_calibration(&self) {
         self.shared_params.trigger_reset_calibration();
+    }
+
+    /// Lazily initializes `DeepFilterNet3` off the real-time thread and hands it
+    /// to the active DSP worker via a lock-free SPSC ring buffer.
+    ///
+    /// While loading, audio continues uninterrupted on `RNNoise`. Once loaded,
+    /// the model stays cached across device/buffer restarts.
+    pub fn ensure_dfnet3_loaded(&mut self) {
+        if !DfNet3Denoiser::is_available() {
+            return;
+        }
+        if self.dfnet3_loaded_in_worker.load(Ordering::Acquire) {
+            return;
+        }
+
+        // If a cached model is ready (e.g., from a previous routing), send it right away.
+        let cached = self.cached_dfnet3.lock().ok().and_then(|mut g| g.take());
+        if let Some(model) = cached {
+            let mut pending = Some(model);
+            if let Ok(mut tx_guard) = self.dfnet_cmd_prod.lock() {
+                if let Some(tx) = tx_guard.as_mut() {
+                    if let Some(m) = pending.take() {
+                        match tx.try_push(m) {
+                            Ok(()) => {
+                                self.dfnet3_loaded_in_worker.store(true, Ordering::Release);
+                                if let Ok(t_guard) = self.active_worker_thread.lock() {
+                                    if let Some(t) = t_guard.as_ref() {
+                                        t.unpark();
+                                    }
+                                }
+                                return;
+                            }
+                            Err(returned) => {
+                                // Queue full or unavailable: return back to cache.
+                                pending = Some(returned);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(m) = pending {
+                if let Ok(mut g) = self.cached_dfnet3.lock() {
+                    *g = Some(m);
+                }
+            }
+            return;
+        }
+
+        // Spawn one-shot background loader thread if not already running.
+        if self
+            .dfnet3_init_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        self.shared_meters.set_dfnet3_loading(true);
+        let in_flight = Arc::clone(&self.dfnet3_init_in_flight);
+        let loaded_flag = Arc::clone(&self.dfnet3_loaded_in_worker);
+        let cached_slot = Arc::clone(&self.cached_dfnet3);
+        let tx_slot = Arc::clone(&self.dfnet_cmd_prod);
+        let worker_thread_slot = Arc::clone(&self.active_worker_thread);
+        let meters = Arc::clone(&self.shared_meters);
+
+        let spawned = thread::Builder::new()
+            .name("clearmic-dfnet3-init".to_string())
+            .spawn(move || {
+                match DfNet3Denoiser::new() {
+                    Ok(model) => {
+                        let boxed = Box::new(model);
+                        let mut delivered = false;
+                        if let Ok(mut tx_guard) = tx_slot.lock() {
+                            if let Some(tx) = tx_guard.as_mut() {
+                                match tx.try_push(boxed) {
+                                    Ok(()) => {
+                                        delivered = true;
+                                        loaded_flag.store(true, Ordering::Release);
+                                    }
+                                    Err(returned) => {
+                                        if let Ok(mut c) = cached_slot.lock() {
+                                            *c = Some(returned);
+                                        }
+                                    }
+                                }
+                            } else if let Ok(mut c) = cached_slot.lock() {
+                                *c = Some(boxed);
+                                delivered = true;
+                            }
+                        } else if let Ok(mut c) = cached_slot.lock() {
+                            *c = Some(boxed);
+                        }
+                        if delivered {
+                            if let Ok(t_guard) = worker_thread_slot.lock() {
+                                if let Some(t) = t_guard.as_ref() {
+                                    t.unpark();
+                                }
+                            }
+                        }
+                    }
+                    Err(_err) => {
+                        // Graceful fallback: stay on Fast (RNNoise) if initialization fails.
+                    }
+                }
+                meters.set_dfnet3_loading(false);
+                in_flight.store(false, Ordering::Release);
+            });
+
+        if spawned.is_err() {
+            self.shared_meters.set_dfnet3_loading(false);
+            self.dfnet3_init_in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -336,6 +462,13 @@ impl AudioEngine {
             HeapRb::<Option<MonitorWorkerSwap>>::new(CMD_RB_CAPACITY).split();
         let (worker_garbage_prod, worker_garbage_cons) =
             HeapRb::<Option<MonitorWorkerSwap>>::new(GARBAGE_RB_CAPACITY).split();
+        let (dfnet_cmd_prod, dfnet_cmd_cons) =
+            HeapRb::<Box<DfNet3Denoiser>>::new(2).split();
+        let (dfnet_garbage_prod, dfnet_garbage_cons) =
+            HeapRb::<Box<DfNet3Denoiser>>::new(2).split();
+
+        let initial_dfnet3 = self.cached_dfnet3.lock().ok().and_then(|mut g| g.take());
+        let had_initial_dfnet3 = initial_dfnet3.is_some();
 
         // Spawn DSP worker thread before starting the input stream so we can wake it.
         let worker = spawn_worker(WorkerConfig {
@@ -346,6 +479,9 @@ impl AudioEngine {
             initial_monitor: initial_worker_mon,
             monitor_cmd_cons: worker_cmd_cons,
             monitor_garbage_prod: worker_garbage_prod,
+            initial_dfnet3,
+            dfnet_cmd_cons,
+            dfnet_garbage_prod,
             shared_params: Arc::clone(&self.shared_params),
             shared_meters: Arc::clone(&self.shared_meters),
         })
@@ -353,6 +489,15 @@ impl AudioEngine {
 
         let worker_parked = worker.parked_flag();
         let worker_thread = worker.thread().cloned();
+        if let Ok(mut g) = self.active_worker_thread.lock() {
+            *g = worker_thread.clone();
+        }
+        self.dfnet3_loaded_in_worker
+            .store(had_initial_dfnet3, Ordering::Release);
+        if let Ok(mut g) = self.dfnet_cmd_prod.lock() {
+            *g = Some(dfnet_cmd_prod);
+        }
+        self.dfnet_garbage_cons = Some(dfnet_garbage_cons);
 
         // Try fixed buffer size first; on fallback recreate ring endpoints cleanly on control thread.
         let (input_stream, in_fallback) = match build_input_stream_once(
@@ -378,10 +523,17 @@ impl AudioEngine {
                 (stream, false)
             }
             Err(_first_err) => {
-                // Tear down worker from failed fixed-buffer attempt and rebuild with Default buffer.
+                // Tear down worker from failed fixed-buffer attempt and recover any cached DFNet3.
                 drop(worker);
                 drop(in_cmd_prod);
                 drop(in_garbage_cons);
+                if let Ok(mut g) = self.dfnet_cmd_prod.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.active_worker_thread.lock() {
+                    *g = None;
+                }
+                self.drain_garbage();
 
                 // Recreate monitor pipeline only if needed so direct_raw_prod is fresh.
                 let (fresh_mon_stream, fresh_mon_rate, fresh_raw_prod, fresh_worker_mon) =
@@ -438,6 +590,10 @@ impl AudioEngine {
                     HeapRb::<Option<MonitorWorkerSwap>>::new(CMD_RB_CAPACITY).split();
                 let (wgp, wgc) =
                     HeapRb::<Option<MonitorWorkerSwap>>::new(GARBAGE_RB_CAPACITY).split();
+                let (dcp, dcc) = HeapRb::<Box<DfNet3Denoiser>>::new(2).split();
+                let (dgp, dgc) = HeapRb::<Box<DfNet3Denoiser>>::new(2).split();
+                let fb_initial_df = self.cached_dfnet3.lock().ok().and_then(|mut g| g.take());
+                let fb_had_df = fb_initial_df.is_some();
 
                 let fb_worker = spawn_worker(WorkerConfig {
                     input_rate,
@@ -447,6 +603,9 @@ impl AudioEngine {
                     initial_monitor: fresh_worker_mon,
                     monitor_cmd_cons: wcc,
                     monitor_garbage_prod: wgp,
+                    initial_dfnet3: fb_initial_df,
+                    dfnet_cmd_cons: dcc,
+                    dfnet_garbage_prod: dgp,
                     shared_params: Arc::clone(&self.shared_params),
                     shared_meters: Arc::clone(&self.shared_meters),
                 })
@@ -454,6 +613,15 @@ impl AudioEngine {
 
                 let fb_parked = fb_worker.parked_flag();
                 let fb_thread = fb_worker.thread().cloned();
+                if let Ok(mut g) = self.active_worker_thread.lock() {
+                    *g = fb_thread.clone();
+                }
+                self.dfnet3_loaded_in_worker
+                    .store(fb_had_df, Ordering::Release);
+                if let Ok(mut g) = self.dfnet_cmd_prod.lock() {
+                    *g = Some(dcp);
+                }
+                self.dfnet_garbage_cons = Some(dgc);
                 let fallback_cfg = StreamConfig {
                     buffer_size: BufferSize::Default,
                     ..in_neg.config.clone()
@@ -485,6 +653,9 @@ impl AudioEngine {
                 self.input_rate = Some(input_rate);
                 self.discord_rate = discord_rate;
                 self.used_default_buffer_fallback = true;
+                if self.shared_params.neural_engine() == NeuralEngine::DeepFilterNet3 {
+                    self.ensure_dfnet3_loaded();
+                }
                 return Ok(self.status());
             }
         };
@@ -498,6 +669,9 @@ impl AudioEngine {
         self.input_rate = Some(input_rate);
         self.discord_rate = discord_rate;
         self.monitor_rate = monitor_rate;
+        if self.shared_params.neural_engine() == NeuralEngine::DeepFilterNet3 {
+            self.ensure_dfnet3_loaded();
+        }
 
         Ok(self.status())
     }
@@ -631,11 +805,19 @@ impl AudioEngine {
         if let Some(mut w) = self.worker.take() {
             w.stop();
         }
+        if let Ok(mut g) = self.dfnet_cmd_prod.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.active_worker_thread.lock() {
+            *g = None;
+        }
         self.drain_garbage();
+        self.dfnet3_loaded_in_worker.store(false, Ordering::Release);
         self.in_cmd_prod = None;
         self.in_garbage_cons = None;
         self.worker_cmd_prod = None;
         self.worker_garbage_cons = None;
+        self.dfnet_garbage_cons = None;
         self.input_rate = None;
         self.discord_rate = None;
         self.monitor_rate = None;
@@ -649,6 +831,13 @@ impl AudioEngine {
         }
         if let Some(gc) = self.worker_garbage_cons.as_mut() {
             while gc.try_pop().is_some() {}
+        }
+        if let Some(gc) = self.dfnet_garbage_cons.as_mut() {
+            while let Some(returned) = gc.try_pop() {
+                if let Ok(mut slot) = self.cached_dfnet3.lock() {
+                    *slot = Some(returned);
+                }
+            }
         }
     }
 

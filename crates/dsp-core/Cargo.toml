@@ -4,7 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+dfnet3 = [
+    "dep:deep_filter",
+    "dep:ndarray",
+    "dep:tract-core",
+    "dep:tract-hir",
+    "dep:tract-onnx",
+    "dep:tract-pulse",
+]
+
 [dependencies]
+deep_filter = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+tract-core = { workspace = true, optional = true }
+tract-hir = { workspace = true, optional = true }
+tract-onnx = { workspace = true, optional = true }
+tract-pulse = { workspace = true, optional = true }
 nnnoiseless = { workspace = true }
 realfft = { workspace = true }
 serde = { workspace = true }

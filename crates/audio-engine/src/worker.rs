@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use dsp_core::{db_to_linear, DspChain, DSP_SAMPLE_RATE, RNNOISE_FRAME_SIZE};
+use dsp_core::{db_to_linear, DfNet3Denoiser, DspChain, DSP_SAMPLE_RATE, RNNOISE_FRAME_SIZE};
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 
@@ -101,6 +101,9 @@ pub struct WorkerConfig {
     pub initial_monitor: Option<MonitorWorkerSwap>,
     pub monitor_cmd_cons: HeapCons<Option<MonitorWorkerSwap>>,
     pub monitor_garbage_prod: HeapProd<Option<MonitorWorkerSwap>>,
+    pub initial_dfnet3: Option<Box<DfNet3Denoiser>>,
+    pub dfnet_cmd_cons: HeapCons<Box<DfNet3Denoiser>>,
+    pub dfnet_garbage_prod: HeapProd<Box<DfNet3Denoiser>>,
     pub shared_params: Arc<SharedParams>,
     pub shared_meters: Arc<SharedMeters>,
 }
@@ -131,10 +134,15 @@ pub fn spawn_worker(cfg: WorkerConfig) -> Result<WorkerHandle, String> {
             let mut monitor = cfg.initial_monitor;
             let mut monitor_cmd_cons = cfg.monitor_cmd_cons;
             let mut monitor_garbage_prod = cfg.monitor_garbage_prod;
+            let mut dfnet_cmd_cons = cfg.dfnet_cmd_cons;
+            let mut dfnet_garbage_prod = cfg.dfnet_garbage_prod;
             let shared_params = cfg.shared_params;
             let shared_meters = cfg.shared_meters;
 
             let mut dsp_chain = DspChain::new();
+            if let Some(df3) = cfg.initial_dfnet3 {
+                let _ = dsp_chain.install_dfnet3(df3);
+            }
             let mut last_cal_epoch = shared_params.calibration_epoch();
             let mut last_reset_cal_epoch = shared_params.reset_calibration_epoch();
             let mut frame_480 = [0.0_f32; RNNOISE_FRAME_SIZE];
@@ -155,6 +163,13 @@ pub fn spawn_worker(cfg: WorkerConfig) -> Result<WorkerHandle, String> {
                     // Send replaced monitor handles back to control thread to avoid
                     // deallocating on the DSP hot thread.
                     let _ = monitor_garbage_prod.try_push(old_mon);
+                }
+
+                // Install lazily loaded DeepFilterNet3 model with zero RT allocations.
+                while let Some(next_df) = dfnet_cmd_cons.try_pop() {
+                    if let Some(old_df) = dsp_chain.install_dfnet3(next_df) {
+                        let _ = dfnet_garbage_prod.try_push(old_df);
+                    }
                 }
 
                 // Apply lock-free calibration start / reset requests from UI.
@@ -245,6 +260,7 @@ pub fn spawn_worker(cfg: WorkerConfig) -> Result<WorkerHandle, String> {
                     // Double-check to prevent lost wakeups between pop and park.
                     if input_cons.is_empty()
                         && monitor_cmd_cons.is_empty()
+                        && dfnet_cmd_cons.is_empty()
                         && !stop_clone.load(Ordering::Acquire)
                     {
                         thread::park_timeout(Duration::from_millis(50));
@@ -253,9 +269,12 @@ pub fn spawn_worker(cfg: WorkerConfig) -> Result<WorkerHandle, String> {
                 }
             }
 
-            // Return monitor ownership to garbage queue on exit if possible.
+            // Return monitor and cached DFNet3 model to control thread so restarts stay instant.
             if let Some(old_mon) = monitor.take() {
                 let _ = monitor_garbage_prod.try_push(Some(old_mon));
+            }
+            if let Some(cached_df) = dsp_chain.take_dfnet3() {
+                let _ = dfnet_garbage_prod.try_push(cached_df);
             }
         })
         .map_err(|e| format!("Failed to spawn DSP worker thread: {e}"))?;
