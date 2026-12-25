@@ -27,7 +27,8 @@ mkdir -p "$WORK_DIR/app-root"
 cp -R "$APP_PATH" "$WORK_DIR/app-root/ClearMic.app"
 
 pkgbuild --analyze --root "$WORK_DIR/app-root" "$WORK_DIR/app-components.plist"
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$WORK_DIR/app-components.plist"
+/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$WORK_DIR/app-components.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$WORK_DIR/app-components.plist"
 
 pkgbuild \
     --root "$WORK_DIR/app-root" \
